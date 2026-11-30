@@ -1,199 +1,584 @@
-# pgflow: Orchestrate postgres commands through a dependency framework.
+# pgflow: orchestrate postgres commands through a dependency framework
 
-## Features:
-* Run batched commands in background through pgasync library
-* Organize tasks into a dependency framework for automatic start or 
-  cancellation of work
-* No dependencies outside of pgasync (a SQL extension) or dblink
-* Output flow diagrams in graphviz 
-* Simple configuration and usage
+pgflow runs stored procedures as the nodes of a dependency graph (a DAG). A
+flow is configured once with JSON and can then be run any number of times with
+different arguments. Each node starts when its parents finish. When a node
+fails, its descendants are cancelled unless the dependency says to continue.
+Work fans out into parallel steps, and those steps can launch whole child flows.
+
+pgflow is built on [pgasync](https://github.com/merlinm/pgasync), which runs
+the procedures in the background over dblink, on the orchestrator's own
+database or on any database it can reach. Like async, it is 100% SQL.
+
+![A running flow in the pgflow console: node graph coloured by status, node list and tasks](docs/screenshots/run-detail-running.png)
+
+## Contents
+
+* [Features](#features)
+* [Concepts](#concepts)
+* [Requirements](#requirements)
+* [Installation](#installation)
+* [Quick start](#quick-start)
+* [Configuring flows](#configuring-flows)
+* [Writing callbacks](#writing-callbacks)
+* [API](#api)
+* [Monitoring](#monitoring)
+* [Web console](#web-console)
+* [Demo flows](#demo-flows)
+* [Known limitations](#known-limitations)
+* [FAQ](#faq)
+
+## Features
+
+* **Run batched commands in the background** through the pgasync library.
+* **Organize tasks into a dependency framework**, so work starts and is
+  cancelled automatically.
+* **Fan out work.** Static steps live in the configuration and dynamic steps
+  are pushed at run time. Each step can also start a child flow.
+* **Tolerate failure**, with `continue_on_failure` per dependency and
+  `all_steps_must_complete` per node.
+* **Run on any target async knows.** Callbacks can complete synchronously, or
+  asynchronously through an external callback such as a Lambda function.
+* **Control runs:** priorities, timeouts, deferral (sensors), cancel and
+  restart from any node.
+* **Draw flow diagrams** in graphviz, coloured by live status.
+* **Few dependencies:** nothing beyond pgasync and dblink.
+* **Simple configuration and usage**, plus an optional web console.
 
 ## Concepts
-* pgflow defines the following concepts:
+
 ### Flow
-A flow is a sequences set of processes to run in a DAG.  Those proceses are
-always implemented in stored procedures, but are allowed to do anything a stored
-procedure an do. Those procedures can run on the pgflow server itself, but can
-also be run on any server the pgflow server can reach with dblink.
+
+A flow is a named DAG of nodes, defined with `flow.configure_flow()`. Running it
+with `flow.create_flow()` creates a *flow instance* with its own `flow_id` and
+JSON arguments. The same flow can run many times, concurrently if the work
+allows.
 
 ### Node
-A node is a dependency organized step in a flow.  By default, the name of the 
-node itself is a stored procedure that is invoked.  
 
+A node is a dependency organized step in a flow. By default, the node's name
+is the stored procedure it invokes (the *callback*), and that procedure runs on
+the node's async **target**. A node can name a different routine with
+`routine`, or separate routines for the node and its steps with `node_routine`
+and `step_routine`, so many nodes can share one procedure.
+
+Node and routine names must be valid identifiers that aren't reserved words
+(`extract` won't work, `extract_day` will).
+
+Node names are **global**: a node configured in two flows is the same node,
+with the same target and routine, but its dependencies are per flow.
 
 ### Step
-A node can also contain a set of steps, which will run after the node routine is 
-run (if any).  The steps are not designed to run in any particular order, but 
-must each contain one or more arguements that will be used to differentiate them
-from one another.
 
-### Callback Routine
+A node can also contain a set of steps, which run after the node routine has
+run (if there is one). Steps run in no particular order and concurrently, up
+to the limits of the target and pool. Each step carries a JSON object of
+arguments that distinguishes it from the others. A node finishes once its own
+routine and all of its steps have finished.
+
+* **Static steps** are listed in the configuration (`"steps": [{...}, ...]`).
+* **Dynamic steps** are pushed by the node's routine at run time with
+  `flow.push_steps()`, for example one step per partition, tenant or day.
+
+### Dependency
+
+A dependency is a `parent → child` edge. A child starts when all of its parents
+have finished successfully. When a parent fails, the child and its descendants
+are cancelled (*DOA*), unless the edge has `"continue_on_failure": true`, in
+which case the child runs anyway.
+
+### Callback routine
+
+pgflow (unlike the async library) does not execute arbitrary queries. It only
+runs stored procedures that take one argument of type `flow.callback_arguments_t`:
+
+```sql
+CREATE TYPE flow.callback_arguments_t AS
+(
+  flow_id BIGINT,         /* as created by create_flow() */
+  flow TEXT,              /* as created by configure_flow() */
+  flow_arguments JSONB,   /* as passed to create_flow() */
+  node TEXT,              /* this node of the processing chain */
+  step_arguments JSONB,   /* arguments of this step; '{}' for the node itself */
+  task_id BIGINT          /* async task id */
+);
+```
+
+The arguments identify the processing context, so the procedure has the
+information it needs to do its work. A callback succeeds by returning and fails
+by raising an exception. On a target with `asynchronous_finish`, it completes
+when something calls `flow.finish()`.
+
+### Sub-flows
+
+A node with `"steps_to_flow": "child_flow"` turns each of its steps into a run
+of `child_flow`, with the step arguments as that flow's arguments. The step
+completes when the child flow completes. A node can push the steps dynamically
+(one child flow per tenant, say). The node's target must have
+`asynchronous_finish` set and the node must be `"synchronous": true`, so that
+the steps wait for their child flows while the node routine itself completes
+normally.
+
+### Empty nodes
+
+A node with `"empty": true` runs no routine of its own. Use it as a join point,
+or for a node whose work is all in its static steps.
+
+## Requirements
+
+* **PostgreSQL 14 or later** for the server library (`flow_server.sql`; async
+  needs `CREATE OR REPLACE TRIGGER`).
+* **PostgreSQL 16 or later** for `flow_ui.sql` (it uses `any_value()`).
+* **pgasync**, installed first: `async.sql` everywhere, `async_server.sql` on the
+  orchestration server.
+* **dblink**, which comes with pgasync.
+
+pgflow is tested on PostgreSQL 16 and 19.
 
 ## Installation
 
-### Installation of pgasync library
+| File | Install on | Purpose |
+|---|---|---|
+| `flow.sql` | every database where flows are created or callbacks run (server and clients) | callback type, client API (`create_flow`, `push_steps`, `finish`, …) |
+| `flow_server.sql` | the orchestration server | tables, configuration, the engine (hooks into `async.main()`) |
+| `flow_ui.sql` | the orchestration server (optional, recommended) | status views, `graphviz()`, `flows()`, `task_list()` |
 
-### Installation of pgflow library
+Install pgasync first, then the flow files in the order above. The scripts are
+idempotent, so re-running them upgrades functions and views in place. Pick the
+mode that fits your environment.
 
-```shell
-psql < pgflow.sql # install first, for client and server
-psql < pgflow_server.sql # install second, for server only
-psql < pgflow_ui.sql # install third, for server only
+### 1. Docker: everything, with the web console and demo flows
+
+`ui/deploy` starts PostgreSQL 19 with async and flow installed, an orchestrator,
+PostgREST, the web console and (optionally) the demo flows:
+
+```sh
+# lib/async and lib/flow checked out side by side
+cd ui/deploy
+cp .env.example .env       # change PGRST_JWT_SECRET for anything non-local
+docker compose up -d
+open http://localhost:8080
+psql -h localhost -p 5433 -U postgres flowdb      # password: postgres
 ```
 
-### Configuration of pgflow and pgasync
+Variants, such as running the console against an existing database
+(`docker-compose.external.yml`) or choosing a PostgreSQL version with
+`PGFLOW_PG_VERSION`, are covered in the [console README](ui/README.md).
 
-### loading pgflow library 
+### 2. Into an existing database (scripts)
 
-## Important data strucutres
+Server, callbacks and targets all live in one database.
 
-### Tables
+```sh
+psql -d mydb -v ON_ERROR_STOP=1 \
+  -f ../async/async.sql -f ../async/async_server.sql -f ../async/async_ui.sql \
+  -f flow.sql -f flow_server.sql -f flow_ui.sql
+```
 
-#### arguments
-
-The client only table flow.arguments contains a cache of the flow arguments so
-that they don't have to be passed repeatedly to the processing routines.
-
-### Views
-#### v_flow_task
-#### v_flow_node_status
-#### v_flow_status
-
-### Composite Types
-#### callback_arguments_t
-
-pgflow (unlike the async library) does not execute arbitrary queries but only 
-runs stored procedure with a specfic argument of type callback_arguments_t.
-
-The purpose fo these arguments is to identify the processing context so that 
-the procedure can have the information it needs to complete work.
+Configure async with at least a target the callbacks can run on, start the
+orchestrator (see
+[pgasync: running the orchestrator](https://github.com/merlinm/pgasync#running-the-orchestrator)),
+and you're ready for the [quick start](#quick-start).
 
 ```sql
-
-CREATE TYPE flow.callback_arguments_t AS
-(
-  flow_id BIGINT,         /* as created by run_flow() */
-  flow TEXT,              /* as created by configure_flow() */
-  flow_arguments JSONB,   /* as passed to run_flow() */
-  node TEXT,              /* this node of processing chain */
-  step_arguments JSONB,   /* arguments particular to this step of the node */
-  task_id BIGINT          /* async task id */
-);
-
+SELECT async.configure('{
+  "control": {"self_connection_string": "host=localhost dbname=mydb user=flow_owner password=..."},
+  "targets": [{"target": "SELF",
+               "connection_string": "host=localhost dbname=mydb user=flow_owner password=...",
+               "max_concurrency": 16}]
+}');
 ```
 
+```sh
+# keep the orchestrator running: pg_cron, or an external loop
+psql -d mydb -c "SELECT cron.schedule('async', '* * * * *', 'CALL async.main()')"
+```
+
+### 3. Dedicated orchestration server, with client and target databases
+
+The orchestrator and flow state live in their own database, and callbacks run
+in the application databases.
+
+```sh
+# orchestration server
+psql -d orchestrator -f async.sql -f async_server.sql -f async_ui.sql \
+                     -f flow.sql  -f flow_server.sql  -f flow_ui.sql
+
+# each database where callbacks run or flows are started
+psql -d appdb -f async.sql -f flow.sql
+psql -d appdb -c "SELECT async.server('host=orch.internal dbname=orchestrator user=... password=...')"
+```
+
+* **Configure each application database as an async target** on the server,
+  and point the nodes at it.
+* **Client calls forward to the server.** In a client database,
+  `flow.create_flow()`, `flow.push_steps()`, `flow.finish()` and
+  `flow.defer()` forward to the server over dblink. Flow arguments are cached
+  locally in `flow.arguments`.
+* **`flow.push_steps()` and `flow.finish()` commit the caller's transaction**
+  before forwarding (`_flush_transaction_when_client`), so the server never
+  sees steps for work that isn't committed yet. Pass `false` if your callback
+  has its own exception handling.
+
+### 4. Bundled scripts
+
+`dist/build.sh` concatenates the sources (run the async one too):
+
+```sh
+(cd ../async/dist && ./build.sh) && (cd dist && ./build.sh)
+psql -d mydb -f ../async/dist/scripts/async_server_full.sql -f dist/scripts/flow_server_full.sql
+psql -d appdb -f ../async/dist/scripts/async_client_full.sql -f dist/scripts/flow_client_full.sql
+```
+
+### 5. As extensions (self-managed servers)
+
+```sh
+(cd ../async/dist && ./build.sh && make -C extension/server install && make -C extension/client install)
+(cd dist && ./build.sh && make -C extension/server install && make -C extension/client install)
+```
+
+```sql
+CREATE EXTENSION dblink;          -- first: no nested CREATE EXTENSION
+CREATE EXTENSION async;           -- then async
+CREATE EXTENSION flow;            -- server database
+
+CREATE EXTENSION async_client;    -- client databases
+CREATE EXTENSION flow_client;
+```
+
+The same caveats apply as for async:
+
+* **The `.control` files declare no `requires`**, so create the extensions in
+  order.
+* **`pg_dump` doesn't dump extension table data**, so flow configuration and
+  history would be missing from logical backups unless the tables are
+  registered with `pg_extension_config_dump()`.
+* **There are no upgrade scripts.**
+
+For most installs the plain scripts (modes 2–4) are simpler.
+
+### 6. Managed cloud (RDS, Cloud SQL, Azure, …)
+
+Use mode 2 or 3 with the plain scripts. dblink is available on all the major
+platforms. Connection strings need passwords, because the orchestrator isn't a
+superuser there. Use pg_cron, where it's offered, to keep `async.main()` running.
+
+### Patches
+
+`../patches` contains fixes for bugs found while building the console (restart
+from the root, empty nodes with steps, configure time on dense graphs, defer
+races, …). See [PATCHES.md](../patches/PATCHES.md). Behaviour that depends on
+them is marked **†** below. To apply:
+
+```sh
+cd lib/async && git apply ../patches/async-fixes.patch
+cd ../flow   && git apply ../patches/flow-fixes.patch
+# re-run the scripts (or dist/build.sh) on your databases; ../patches/verify/verify.sh checks the result
+```
+
+## Quick start
+
+```sql
+-- three callbacks
+CREATE PROCEDURE extract_day(a flow.callback_arguments_t) AS $$
+BEGIN
+  RAISE NOTICE 'extracting %', a.flow_arguments->>'day';
+END $$ LANGUAGE plpgsql;
+
+CREATE PROCEDURE load_partition(a flow.callback_arguments_t) AS $$
+BEGIN
+  PERFORM pg_sleep(1);   -- a.step_arguments->>'part' says which one
+END $$ LANGUAGE plpgsql;
+
+CREATE PROCEDURE publish_report(a flow.callback_arguments_t) AS $$
+BEGIN NULL; END $$ LANGUAGE plpgsql;
+
+-- extract_day -> load_parts (4 parallel steps) -> publish_report
+SELECT flow.configure_flow('daily_load', '{
+  "nodes": [
+    {"node": "extract_day", "target": "SELF"},
+    {"node": "load_parts", "target": "SELF", "routine": "load_partition", "empty": true,
+     "steps": [{"part": 1}, {"part": 2}, {"part": 3}, {"part": 4}],
+     "dependencies": [{"parent": "extract_day"}]},
+    {"node": "publish_report", "target": "SELF",
+     "dependencies": [{"parent": "load_parts"}]}
+  ]
+}');
+
+-- run it
+SELECT flow.create_flow('daily_load', '{"day": "2026-11-30"}');
+
+-- watch it
+SELECT flow_id, flow, complete, count_finished_nodes, count_nodes, first_error
+FROM flow.v_flow_status ORDER BY flow_id DESC LIMIT 5;
+
+SELECT node, status, steps_finished, steps FROM flow.v_flow_node_status WHERE flow_id = 1;
+--      node      |  status  | steps_finished | steps
+-- extract_day    | Finished |              0 |     0
+-- load_parts     | Finished |              4 |     4
+-- publish_report | Finished |              0 |     0
+```
+
+## Configuring flows
+
+```sql
+flow.configure_flow(_flow_name TEXT, _configuration JSONB, _append BOOL DEFAULT false)
+```
+
+```json
+{
+  "concurrency_group_routine": "my_schema.pick_pool",
+  "nodes": [
+    {
+      "node": "load_fact",
+      "target": "WAREHOUSE",
+      "node_routine": "etl.plan_fact",
+      "step_routine": "etl.load_fact_day",
+      "dependencies": [{"parent": "load_dim"}, {"parent": "audit", "continue_on_failure": true}],
+      "steps": [{"day": "2026-11-29"}, {"day": "2026-11-30"}],
+      "priority": 0,
+      "node_timeout": "10 minutes",
+      "step_timeout": "2 minutes"
+    }
+  ]
+}
+```
+
+### Node keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `node` | required | name; lower case, `[a-z][a-z_0-9]*`, optionally schema qualified. Also the default routine name |
+| `target` | — | async target the callbacks run on |
+| `routine` | node name | callback for both the node and its steps |
+| `node_routine` / `step_routine` | `routine` | separate callbacks for the node task and for step tasks |
+| `dependencies` | `[]` | `[{"parent": "...", "continue_on_failure": false}]` |
+| `steps` | `[]` | static steps: an array of JSON objects (each must differ and must not be `{}`) |
+| `empty` | false | don't run a node routine; the node is just its steps, or a join point |
+| `all_steps_must_complete` | true | when a step fails, fail the node and cancel the remaining steps; if false, the node succeeds regardless |
+| `steps_to_flow` | — | each step runs this flow as a child flow ([sub-flows](#sub-flows)) |
+| `synchronous` | false | treat the node task as synchronous even on an `asynchronous_finish` target (steps still use the target's mode) |
+| `priority` | 0 | task priority, lower first (−99…99 when set at run time) |
+| `node_timeout` / `step_timeout` | target / async default | maximum run time |
+| `track_yielded` | `steps` | which yielded (waiting) tasks keep their concurrency slot: `node`, `steps`, `all`, `none`, or `target` (use the target's setting) |
+
+`concurrency_group_routine` (flow level) names a function
+`(flow_id BIGINT, node TEXT) RETURNS TEXT` that returns an async concurrency
+pool for each node's tasks. Use it, for example, to throttle per customer
+across flows.
+
+### Things to know
+
+* **Reconfiguring replaces the flow's nodes, dependencies and steps** with the
+  document. With `_append := true`, it only adds.
+* **Some keys keep their old value when omitted.** For `target`, `priority`,
+  `empty`, `all_steps_must_complete`, `steps_to_flow`, `synchronous`,
+  `track_yielded` and `continue_on_failure`, an omitted key keeps the old value
+  rather than resetting to the default. To clear one, set it explicitly.
+* **Nodes are shared between flows.** Changing a node's target or routine in one
+  flow changes it everywhere that node is used.
+* **Read the current configuration back** with `flow.configuration()` (all
+  flows) or the `flow.v_flow_configuration` view.
+* **Configuration doesn't affect running flows.** Each instance copies its
+  dependencies when it's created.
+
+## Writing callbacks
+
+A plain node: do the work and return. Raise an exception to fail.
+
+```sql
+CREATE PROCEDURE etl.refresh_marts(a flow.callback_arguments_t) AS $$
+BEGIN
+  REFRESH MATERIALIZED VIEW CONCURRENTLY mart.daily_sales;
+END $$ LANGUAGE plpgsql;
+```
+
+**Dynamic fan-out:** push one step per unit of work from the node routine. The
+steps run with `step_routine`, and the node finishes when they all have.
+
+```sql
+CREATE PROCEDURE etl.plan_fact(a flow.callback_arguments_t) AS $$
+BEGIN
+  CALL flow.push_steps(a.flow_id, a.node,
+    (SELECT array_agg(jsonb_build_object('day', d::date))
+     FROM generate_series(current_date - 13, current_date, '1 day') d));
+END $$ LANGUAGE plpgsql;
+
+CREATE PROCEDURE etl.load_fact_day(a flow.callback_arguments_t) AS $$
+BEGIN
+  INSERT INTO fact_orders SELECT * FROM stage_orders
+  WHERE order_ts::date = (a.step_arguments->>'day')::date;
+END $$ LANGUAGE plpgsql;
+```
+
+**Sensor or polling:** check a condition, and defer instead of holding a worker
+while waiting. The task runs again after the interval. Bound the total wait
+with `node_timeout`.
+
+```sql
+CREATE PROCEDURE etl.wait_for_export(a flow.callback_arguments_t) AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM export_log WHERE day = (a.flow_arguments->>'day')::date)
+  THEN
+    CALL flow.defer(a, '30 seconds');
+  END IF;
+END $$ LANGUAGE plpgsql;
+```
+
+**External completion:** on an `asynchronous_finish` target the callback only
+hands the work off, and the external system reports back.
+
+```sql
+CREATE PROCEDURE ext.start_job(a flow.callback_arguments_t) AS $$
+BEGIN
+  PERFORM ext.submit_job(a.task_id, a.step_arguments);   -- e.g. aws_lambda.invoke(... 'Event')
+END $$ LANGUAGE plpgsql;
+
+-- later, from the job (directly or via any database with flow.sql installed):
+CALL flow.finish(ARRAY[12345]::BIGINT[]);                          -- success
+CALL flow.finish(ARRAY[12345]::BIGINT[], true, 'upstream 500');   -- failure
+```
+
+**Reading flow arguments** in code that doesn't have the callback arguments at
+hand: `flow.args(flow_id)`.
 
 ## API
 
-### configure_flow()
+All of these are in `flow.sql`, so they work on the server and, by forwarding,
+in client databases.
 
-Configuring a flow
+| Routine | Purpose |
+|---|---|
+| `flow.configure_flow(_flow_name, _configuration JSONB, _append BOOL DEFAULT false)` | create or replace a flow definition |
+| `flow.configuration() RETURNS JSONB` | all flow definitions, in `configure_flow` format |
+| `flow.create_flow(_flow, _arguments JSONB, _only_these_nodes TEXT[] DEFAULT NULL, …, _force_priority INT DEFAULT NULL) RETURNS BIGINT` | run a flow; returns `flow_id`. `_only_these_nodes` runs a subset (other nodes count as done); `_force_priority` runs every task at one priority |
+| `flow.cancel(_flow_id)` | cancel a running flow, its tasks and its child flows |
+| `flow.restart_flow(_flow_id, _node TEXT DEFAULT NULL)` | re-run from `_node` (the node and its descendants), or the whole flow when `_node` is NULL **†** |
+| `flow.set_priority(_flow_id, _priority)` | change the priority of a flow's pending tasks (from client databases **†**) |
+| `flow.set_step_priority(_flow_id, _task_id, _priority)` | change one task's priority (from client databases **†**) |
+| `CALL flow.push_steps(_flow_id, _node, _arguments JSONB[], _flush_transaction_when_client DEFAULT true, _yield_upon_finish DEFAULT true)` | add steps to a running node; with `_yield_upon_finish`, the node waits for them |
+| `CALL flow.finish(_args flow.callback_arguments_t, _failed DEFAULT false, _error_message DEFAULT NULL, …)` | complete the task identified by callback arguments |
+| `CALL flow.finish(_task_ids BIGINT[], _failed DEFAULT false, _error_message DEFAULT NULL, …)` | complete tasks by id (external callbacks) |
+| `CALL flow.defer(_args, _duration INTERVAL)` | re-run this task after `_duration` |
+| `flow.args(_flow_id) RETURNS JSONB` | the flow's arguments (cached on clients) |
+| `flow.graphviz(_flow_id) RETURNS TEXT` | DOT source for the flow, coloured by status (`flow_ui.sql`) |
 
-```sql
-CREATE OR REPLACE FUNCTION flow.configure_flow(
-  _flow_name TEXT,
-  _configuration JSONB,
-  _append BOOL DEFAULT FALSE) RETURNS VOID AS
-$$
-...
-```
+`create_flow` was called `run_flow` in older versions of this README.
 
-### run_flow() 
-Run_flow runs a previously configured flow.  A flow can be run many times. 
+## Monitoring
 
-```sql
-CREATE OR REPLACE FUNCTION flow.run_flow(
-  _flow TEXT,
-  _arguments JSONB,
-  _only_these_nodes TEXT[] DEFAULT NULL, 
-  _add_parents BOOL DEFAULT FALSE, /* XXX: not implemented */
-  _add_children BOOL DEFAULT FALSE, /* XXX: not implemented */
-  _parent_task_id BIGINT DEFAULT NULL,
-  flow_id OUT BIGINT) RETURNS BIGINT AS
-...
-```
+`flow_ui.sql` provides:
 
-### push_steps()
-
-```sql
-CREATE OR REPLACE PROCEDURE flow.push_steps(
-  _flow_id BIGINT,  
-  _node TEXT,
-  _arguments JSONB[],
-  _flush_transaction_when_client BOOL DEFAULT TRUE) AS
-$$
-...
-```
-
-### finish()
+| Object | Shows |
+|---|---|
+| `flow.v_flow_status` | one row per flow instance: `complete`, node counts (total, finished, failed), first error, run time, arguments |
+| `flow.v_flow_node_status` | one row per node of each instance: status, target, step counts (pending, running, finished, failed), timing |
+| `flow.v_flow_task_status` | node and step tasks with async state |
+| `flow.v_flow_task` | `async.task` joined with flow ids, node and step arguments (`flow_server.sql`) |
+| `flow.v_flow_configuration` | configured nodes, targets, routines and dependencies |
+| `flow.flows(_limit)` / `flow.task_list(_flow_id)` | the same as JSON, for UIs |
+| `flow.graphviz(_flow_id)` | DOT graph; render with `dot -Tsvg` or the console |
 
 ```sql
-CREATE OR REPLACE PROCEDURE flow.finish(
-  _args flow.callback_arguments_t,
-  _failed BOOL DEFAULT false,
-  _error_message TEXT DEFAULT NULL,
-  _flush_transaction_when_client BOOL DEFAULT true) AS
-$$
-...
+-- what failed in the last day?
+SELECT flow_id, flow, count_failed_nodes, first_error FROM flow.v_flow_status
+WHERE count_failed_nodes > 0 ORDER BY flow_id DESC LIMIT 20;
+
+-- render a flow
+\copy (SELECT flow.graphviz(42)) TO '/tmp/flow42.dot'
+-- $ dot -Tsvg /tmp/flow42.dot > flow42.svg
 ```
 
-### cancel()
+## Web console
 
+[`ui/`](ui/README.md) is a browser console over PostgREST for pgflow and
+pgasync. It covers flow runs (live graphs with pan and zoom, node and step
+status), starting, cancelling, restarting and re-prioritizing flows, a flow
+editor with validation and cycle checks, tasks, targets and pools, and the
+orchestrator. Access is role based: viewer, operator or admin.
 
-```sql
-CREATE OR REPLACE FUNCTION flow.cancel(
-  _flow_id BIGINT) RETURNS VOID AS
-$$
-...
-```
+| | |
+|---|---|
+| ![Flow runs](docs/screenshots/flow-runs.png) | ![ETL run](docs/screenshots/run-detail-etl.png) |
+| Flow runs, filterable by flow and status | A finished nightly ETL run: per-day load steps, a tolerated failure edge |
+| ![Failed run](docs/screenshots/run-detail-failed.png) | ![Flows](docs/screenshots/flows.png) |
+| A failed run: the failing step's error, cancelled descendants | Configured flows |
+| ![Flow configuration](docs/screenshots/flow-config.png) | ![Flow editor](docs/screenshots/flow-editor.png) |
+| Flow configuration graph and node table | Flow editor (JSON, validated server-side) |
+| ![Tasks](docs/screenshots/tasks.png) | ![Dashboard](docs/screenshots/dashboard.png) |
+| Tasks across all flows | Orchestrator dashboard |
 
-## Examples
+## Demo flows
 
+`ui/sql/demo_flows.sql` installs 16 example flows (the Docker stack loads them
+by default). There are stress tests for both libraries: 10k-task fan-outs,
+wide and deep DAGs, sub-flow fan-out, pool contention and async callbacks.
+There are also common orchestration patterns: nightly ETL with a data-quality
+gate, ordered materialized-view refreshes, partition maintenance, chunked
+backfills, per-tenant sub-flows, sensors, timeouts with cleanup and
+best-effort fan-out. `SELECT * FROM demo.catalog` lists them with their
+arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) describes each one.
 
-## FAQ: 
-  Q: Will pgflow ever invoke non-procedure targts?  What about running an http
-     request?
+## Known limitations
 
-  A: It is very unlikely pgflow will ever suport invoking non-procedure targets,
-     this would make the library more complex and require additional 
-     dependencies.  However, the procedures invoked from pgflow can take just 
-     about any action that is supported by the rich postgres extension 
-     ecosystem.
+* **`walk_flow()` cost grows with the number of paths** through the graph, so
+  very dense DAGs configure slowly. The patches remove the worst case.
+* **Mutexes (`flow.mutex`) and `_add_parents` / `_add_children` aren't
+  implemented.**
+* **The `track_yielded` and `concurrency_group_routine` options** have little
+  test coverage.
+* **Unpatched issues** are listed in [PATCHES.md](../patches/PATCHES.md#not-patched-design-decisions-to-make).
 
-  Q: What's the difference between nodes and steps?
+## FAQ
 
-  A: Nodes are appropriate to organize dependencies. Steps are appropriate to 
-     process lists of things that operate at the same dependency level. 
+**Q: Will pgflow ever invoke non-procedure targets? What about running an HTTP
+request?**
 
-  Q: What is the minimum version of postgres async can run on?
+A: It's very unlikely pgflow will ever support invoking non-procedure targets.
+That would make the library more complex and add dependencies. However, the
+procedures invoked from pgflow can take just about any action the rich
+postgres extension ecosystem supports (http, aws_lambda, postgres_fdw, …).
 
-  A: pgflow (and async) require postgres 11, which introduced stored procedure 
-     support
+**Q: What's the difference between nodes and steps?**
 
-  Q: Does pgflow include an administrative interface?  
+A: Nodes are for organizing dependencies. Steps are for processing lists of
+things that sit at the same dependency level.
 
-  A: Currently no, as an interface would require a lot of additional 
-     considerations such as authorization, authentication, and other complex 
-     requirements.  However,  the library is defined to have an interface bolted 
-     directly on. 
+**Q: What is the minimum version of postgres pgflow can run on?**
 
-  Q: What kinds of considerations are there for invoking endpoints with 3rd 
-     party libraries that can run a very long time?
+A: PostgreSQL 14 for the server libraries (pgasync uses
+`CREATE OR REPLACE TRIGGER`), and 16 for `flow_ui.sql`. Stored procedures
+themselves arrived in 11. It's tested on 16 and 19.
 
-  A: pgflow through pgasync runs all queries in the background.  However, it's 
-     important to understand that a long running procedure that calls into 
-     another library (say, though pgsql-http) will tie down an pgasync 
-     connction for as long as that external routines is running. Furthermore,
-     in may cases, many extensions and other 3rd party libraries do not 
-     respond appropriately to cancel.  It may be better then to have the 
-     target be configured asynchronously so that reponse is not waited for,
-     rather, the external routine response back when done. 
+**Q: Does pgflow include an administrative interface?**
 
-  Q: Can AWS lambda functions be invoked?
+A: Yes. [`ui/`](ui/README.md) is a web console built on PostgREST, with JWT
+authentication and viewer, operator and admin roles. The library was designed
+so an interface could be bolted directly on: the console is a thin
+`pgflow_api` schema over the same functions and views documented here.
 
-  A: Yes! AWS lambda funcions can be invoked synchronously or asynchronously.     
+**Q: What kinds of considerations are there for invoking endpoints with
+third-party libraries that can run a very long time?**
 
+A: pgflow, through pgasync, runs every query in the background. But a
+long-running procedure that calls into another library (say, through
+pgsql-http) ties down a pgasync connection for as long as that external
+routine runs. Furthermore, many extensions and other third-party libraries
+don't respond properly to cancel. It may be better to configure the target as
+asynchronous, so the response isn't waited for; the external routine reports
+back with `flow.finish()` when it's done.
 
+**Q: Can AWS Lambda functions be invoked?**
 
-  
+A: Yes! Lambda functions can be invoked synchronously or asynchronously. For
+asynchronous invocation, use an `asynchronous_finish` target, pass `task_id` to
+the function, and have the function call `flow.finish()` when it completes.
 
+**Q: A child node ran even though its parent failed. Why?**
+
+A: The dependency has `continue_on_failure` set. That's the intended way to
+model "best effort" parents, such as statistics or notifications.
+
+## License
+
+See [LICENSE](LICENSE).

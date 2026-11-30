@@ -82,7 +82,13 @@ CREATE OR REPLACE VIEW flow.v_flow_task_status AS
       WHEN t.task_id IS NULL THEN 'Pending'
       WHEN t.consumed IS NULL THEN 'Pending'
       WHEN t.yielded IS NOT NULL 
-        AND is_node THEN 'Running Steps'
+        AND t.is_node
+        AND EXISTS (
+          SELECT 1 FROM flow.v_flow_task st
+          WHERE 
+            st.flow_id = t.flow_id
+            AND st.node = t.node
+            AND NOT st.is_node) THEN 'Running Steps'
       WHEN t.yielded IS NOT NULL THEN 'Running Async'
       WHEN t.consumed IS NOT NULL THEN 'Running'
       ELSE 'Unknown'
@@ -164,7 +170,9 @@ CREATE OR REPLACE VIEW flow.v_flow_status AS
   ) q;
 
 /* list of flows and their configuration */
-DROP VIEW IF EXISTS flow.v_flow_configuration;
+/* no DROP: dependent views (e.g. an admin UI) would block re-running this
+ * script; CREATE OR REPLACE is enough while the column list is unchanged
+ */
 CREATE OR REPLACE VIEW flow.v_flow_configuration AS
   SELECT 
     fc.flow,

@@ -1,0 +1,1756 @@
+/* pgflow console - single page UI for pgasync / pgflow via PostgREST.
+ * No build step; plain ES2020.  Talks only to the pgflow_api schema.
+ */
+'use strict';
+
+/* ---------------------------------------------------------------- utils */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+function esc(v) {
+  if (v === null || v === undefined) return '';
+  return String(v).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return d.toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+}
+
+function ago(ts) {
+  if (!ts) return '';
+  const s = (Date.now() - new Date(ts).getTime()) / 1000;
+  if (s < 60) return `${Math.max(0, Math.round(s))}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+
+/* grid timestamp: local time to the second (date added when not today);
+   relative age in the tooltip */
+function timeCell(ts) {
+  if (!ts) return '<span class="muted">-</span>';
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const today = d.toDateString() === new Date().toDateString();
+  const txt = today ? time : `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${time}`;
+  return `<span class="tabnum" title="${esc(fmtTime(ts))} (${esc(ago(ts))})">${esc(txt)}</span>`;
+}
+
+function json(v, indent = 2) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'string') {
+    try { return JSON.stringify(JSON.parse(v), null, indent); } catch { return v; }
+  }
+  return JSON.stringify(v, null, indent);
+}
+
+function shortJson(v) {
+  if (v === null || v === undefined) return '';
+  const s = typeof v === 'string' ? v : JSON.stringify(v);
+  return s.length > 80 ? s.slice(0, 77) + '...' : s;
+}
+
+const STATUS_CLASS = {
+  finished: 'good', ok: 'good', idle: 'good', true: 'good',
+  running: 'run', 'running steps': 'run', 'running async': 'run', yielded: 'run',
+  ready: 'mute', pending: 'mute',
+  paused: 'warn', cancelled: 'warn', canceled: 'warn', deferred: 'warn',
+  failed: 'bad', timed_out: 'bad', doa: 'bad', false: 'bad',
+};
+
+function badge(text, cls) {
+  if (text === null || text === undefined || text === '') return '';
+  const key = String(text).toLowerCase();
+  let c = cls || STATUS_CLASS[key];
+  if (!c) {
+    if (key.startsWith('running')) c = 'run';
+    else if (key.includes('stuck') || key.includes('not running') || key.includes('critical')) c = 'bad';
+    else if (key.includes('starting') || key.includes('maintenance') || key.includes('overloaded') || key.includes('disabled') || key.includes('never')) c = 'warn';
+    else c = '';
+  }
+  return `<span class="badge ${c}">${esc(text)}</span>`;
+}
+
+function toast(msg, isError = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (isError ? ' error' : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), isError ? 9000 : 4000);
+}
+
+/* ---------------------------------------------------------------- api */
+
+const DEFAULT_API = window.PGFLOW_API || '/api';
+
+const settings = {
+  get api() {
+    return localStorage.getItem('pgflow.api') || DEFAULT_API;
+  },
+  set api(v) { localStorage.setItem('pgflow.api', v); },
+  get token() { return localStorage.getItem('pgflow.token') || ''; },
+  set token(v) { v ? localStorage.setItem('pgflow.token', v) : localStorage.removeItem('pgflow.token'); },
+};
+
+class ApiError extends Error {
+  constructor(status, body) {
+    const msg = (body && (body.message || body.hint)) || `HTTP ${status}`;
+    super(body && body.details ? `${msg}\n${body.details}` : msg);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function request(method, path, { params, body, headers = {}, count, base: baseOverride } = {}) {
+  const base = (baseOverride || settings.api).replace(/\/$/, '');
+  const qs = params ? '?' + new URLSearchParams(
+    Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')).toString() : '';
+  const h = { Accept: 'application/json', ...headers };
+  if (settings.token) h.Authorization = `Bearer ${settings.token}`;
+  if (body !== undefined) h['Content-Type'] = 'application/json';
+  if (count) h.Prefer = `count=${count}`;
+  const res = await fetch(base + path + qs, {
+    method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch { data = text; } }
+  if (!res.ok) {
+    if (res.status === 401 && data && /JWT/i.test(data.message || '') && location.hash !== '#/settings') {
+      /* expired or invalid token: send the user to the connection page once */
+      toast(`Authentication failed: ${data.message}. Paste a new token.`, true);
+      location.hash = '#/settings';
+    }
+    throw new ApiError(res.status, data);
+  }
+  if (count) {
+    const range = res.headers.get('Content-Range') || '';
+    const total = range.split('/')[1];
+    return { rows: data, total: total && total !== '*' ? Number(total) : null };
+  }
+  return data;
+}
+
+const api = {
+  get: (view, params, opts = {}) => request('GET', '/' + view, { params, ...opts }),
+  rpc: (fn, body = {}) => request('POST', '/rpc/' + fn, { body }),
+  rpcGet: (fn, params) => request('GET', '/rpc/' + fn, { params }),
+};
+
+/* ---------------------------------------------------------------- state */
+
+const state = {
+  who: null,
+  timers: [],
+  autoRefresh: localStorage.getItem('pgflow.autorefresh') !== 'off',
+};
+
+const can = {
+  view: () => state.who && state.who.can_view,
+  operate: () => state.who && state.who.can_operate,
+  admin: () => state.who && state.who.can_admin,
+};
+
+function every(ms, fn) {
+  const id = setInterval(() => {
+    if (state.autoRefresh && !document.hidden && !$('#modal').open) fn();
+  }, ms);
+  state.timers.push(id);
+}
+
+function clearTimers() {
+  state.timers.forEach(clearInterval);
+  state.timers = [];
+  (state.cleanup || []).forEach(fn => fn());
+  state.cleanup = [];
+}
+
+/* fit-to-window layout is active (matches the media query in app.css) */
+const FIT_QUERY = '(min-width: 1000px) and (min-height: 560px)';
+const fitActive = () => app().classList.contains('fit') && window.matchMedia(FIT_QUERY).matches;
+
+/* call fn (debounced) when the window is resized, for the current page only */
+function onResize(fn, ms = 150) {
+  let t;
+  const h = () => { clearTimeout(t); t = setTimeout(fn, ms); };
+  window.addEventListener('resize', h);
+  state.cleanup = state.cleanup || [];
+  state.cleanup.push(() => { clearTimeout(t); window.removeEventListener('resize', h); });
+}
+
+function refreshToggle() {
+  return `<label class="refresh"><input type="checkbox" id="autorefresh" ${state.autoRefresh ? 'checked' : ''}> auto refresh</label>`;
+}
+
+function bindRefreshToggle() {
+  const el = $('#autorefresh');
+  if (el) el.onchange = () => {
+    state.autoRefresh = el.checked;
+    localStorage.setItem('pgflow.autorefresh', el.checked ? 'on' : 'off');
+  };
+}
+
+/* true if the response looks like it came from the pgflow API */
+function isWhoami(rows) {
+  return Array.isArray(rows) && rows[0] && typeof rows[0].role === 'string';
+}
+
+async function loadWho() {
+  try {
+    const rows = await api.get('whoami');
+    if (!isWhoami(rows)) throw new Error(`${settings.api} did not answer like the pgflow API`);
+    state.who = rows[0];
+    state.whoError = null;
+  } catch (e) {
+    state.who = null;
+    state.whoError = e;
+    /* A remembered API URL (e.g. from a non-Docker setup) may no longer be
+     * valid.  If the default same-origin endpoint works, switch to it.  Auth
+     * failures are left alone: the URL is fine, the token is not.
+     */
+    if (settings.api !== DEFAULT_API && !(e instanceof ApiError && e.status === 401)) {
+      try {
+        const rows = await request('GET', '/whoami', { base: DEFAULT_API });
+        if (isWhoami(rows)) {
+          const old = settings.api;
+          settings.api = DEFAULT_API;
+          toast(`Could not reach the API at ${old}; switched to ${DEFAULT_API}.`);
+          return loadWho();
+        }
+      } catch { /* default does not work either; report the original error */ }
+    }
+  }
+  const w = state.who;
+  $('#who').innerHTML = w
+    ? `${esc(w.role.replace('pgflow_', ''))}${w.can_view ? '' : ' (no access)'}`
+    : 'not connected';
+  $('#dbname').textContent = w ? `db: ${w.database}` : ' ';
+}
+
+/* ---------------------------------------------------------------- tables */
+
+/* cols: [{ key, label, render?(row), cls? }] */
+function table(rows, cols, { onRow, rowKey, empty = 'Nothing here.' } = {}) {
+  if (!rows || !rows.length) return `<div class="empty">${esc(empty)}</div>`;
+  const head = cols.map(c => `<th>${esc(c.label)}</th>`).join('');
+  const body = rows.map((r, i) => {
+    const tds = cols.map(c => {
+      const v = c.render ? c.render(r) : esc(r[c.key]);
+      return `<td class="${c.cls || ''}">${v ?? ''}</td>`;
+    }).join('');
+    return `<tr data-i="${i}" ${rowKey ? `data-key="${esc(r[rowKey])}"` : ''} class="${onRow ? 'click' : ''}">${tds}</tr>`;
+  }).join('');
+  return `<div class="table-wrap"><table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function bindRows(container, rows, onRow) {
+  $$('tbody tr', container).forEach(tr => {
+    tr.addEventListener('click', ev => {
+      if (ev.target.closest('button, a, input, select')) return;
+      onRow(rows[Number(tr.dataset.i)], ev);
+    });
+  });
+}
+
+function pager(offset, limit, total, shown) {
+  const end = offset + shown;
+  return `<div class="pager">
+    <span>${shown ? `${offset + 1}-${end}` : '0'}${total !== null && total !== undefined ? ` of ${total}` : ''}</span>
+    <button class="small" data-page="prev" ${offset <= 0 ? 'disabled' : ''}>Prev</button>
+    <button class="small" data-page="next" ${(total !== null && total !== undefined ? end >= total : shown < limit) ? 'disabled' : ''}>Next</button>
+  </div>`;
+}
+
+/* ---------------------------------------------------------------- modal */
+
+function modal(html, onSubmit) {
+  const dlg = $('#modal');
+  dlg.innerHTML = `<form method="dialog">${html}</form>`;
+  const form = $('form', dlg);
+  form.addEventListener('submit', async ev => {
+    const btn = ev.submitter;
+    if (btn && btn.value === 'cancel') return;
+    ev.preventDefault();
+    try {
+      if (btn) btn.disabled = true;
+      const keep = await onSubmit(new FormData(form), form);
+      if (keep !== true) dlg.close();
+    } catch (e) {
+      const errEl = $('.form-error', form);
+      if (errEl) errEl.textContent = e.message; else toast(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  dlg.showModal();
+  const first = $('input:not([type=hidden]), textarea, select', form);
+  if (first) first.focus();
+  return form;
+}
+
+function confirmDialog(title, text, okLabel, fn, danger = true) {
+  modal(`<h3>${esc(title)}</h3><div>${text}</div>
+    <div class="form-error err-text"></div>
+    <div class="buttons"><button value="cancel" formnovalidate>Close</button>
+    <button class="${danger ? 'danger' : 'primary'}" value="ok">${esc(okLabel)}</button></div>`, fn);
+}
+
+async function act(fn, okMsg, after) {
+  try {
+    const r = await fn();
+    if (okMsg) toast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+    if (after) await after(r);
+    return r;
+  } catch (e) {
+    toast(e.message, true);
+    throw e;
+  }
+}
+
+/* ---------------------------------------------------------------- graphs */
+
+let vizPromise = null;
+function viz() {
+  if (!vizPromise) vizPromise = window.Viz ? Viz.instance() : Promise.reject(new Error('viz.js not loaded'));
+  return vizPromise;
+}
+
+const NODE_FILL = {
+  Pending: '#eceef1', Running: '#cfe3fb', 'Running Steps': '#cfe3fb', 'Running Async': '#cfe3fb',
+  Finished: '#cdeed3', Failed: '#f9cfcf', Cancelled: '#f6e3b8', Unknown: '#eceef1', config: '#e8eefc',
+};
+const NODE_BORDER = {
+  Pending: '#8a9099', Running: '#1b64be', 'Running Steps': '#1b64be', 'Running Async': '#1b64be',
+  Finished: '#0a8a1f', Failed: '#c62f30', Cancelled: '#9a6400', Unknown: '#8a9099', config: '#2370cd',
+};
+
+function dq(s) { return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'; }
+function hl(s) { return esc(s); }
+
+/* nodes: [{node, target, status?, lines: []}], edges: [{parent, child, continue_on_failure}] */
+function buildDot(nodes, edges, { rankdir = 'TB', selected } = {}) {
+  if (rankdir !== 'LR') rankdir = 'TB';
+  const out = [
+    'digraph flow {',
+    `  graph [rankdir=${rankdir} bgcolor="transparent" nodesep=0.35 ranksep=0.45 pad=0.2];`,
+    '  node [shape=plain fontname="Helvetica" fontsize=11];',
+    '  edge [color="#8a9099" arrowsize=0.7 penwidth=1.2];',
+  ];
+  for (const n of nodes) {
+    const st = n.status || 'config';
+    const fill = NODE_FILL[st] || NODE_FILL.Unknown;
+    const border = NODE_BORDER[st] || NODE_BORDER.Unknown;
+    const pen = n.node === selected ? 3 : 1;
+    const rows = (n.lines || []).filter(Boolean)
+      .map(l => `<TR><TD ALIGN="LEFT"><FONT POINT-SIZE="9" COLOR="#3c4148">${hl(l)}</FONT></TD></TR>`).join('');
+    out.push(`  ${dq(n.node)} [tooltip=${dq(n.node + (n.status ? ' - ' + n.status : ''))} label=<<TABLE BORDER="${pen}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="5" COLOR="${border}" BGCOLOR="${fill}" STYLE="ROUNDED">`
+      + `<TR><TD ALIGN="LEFT"><B><FONT COLOR="#191919">${hl(n.node)}</FONT></B></TD></TR>${rows}</TABLE>>];`);
+  }
+  for (const e of edges) {
+    const attrs = e.continue_on_failure ? ' [style=dashed tooltip="continues on failure"]' : '';
+    out.push(`  ${dq(e.parent)} -> ${dq(e.child)}${attrs};`);
+  }
+  out.push('}');
+  return out.join('\n');
+}
+
+/* natural size of a viz.js svg in CSS px (graphviz emits pt) */
+function svgNaturalSize(svg) {
+  const px = v => {
+    const n = parseFloat(v);
+    return /pt$/.test(v) ? n * 4 / 3 : n;
+  };
+  return { w: px(svg.getAttribute('width')), h: px(svg.getAttribute('height')) };
+}
+
+const MAX_FIT_ZOOM = 1.25;   /* "Fit" never enlarges more than this */
+const MIN_ZOOM = 0.05;
+const MAX_ZOOM = 6;
+
+/* scale factor that fits a w x h graph into the container */
+function fitScale(container, w, h) {
+  const cw = container.clientWidth - 16, ch = container.clientHeight - 16;
+  if (cw <= 0 || ch <= 0 || !w || !h) return 1;
+  return Math.min(MAX_FIT_ZOOM, cw / w, ch / h);
+}
+
+/* ---- pan / zoom viewer ------------------------------------------------------
+ * A .graph container becomes a fixed viewport holding the svg at its natural
+ * size, positioned with translate(tx, ty) scale(s).  The view state lives on
+ * the container element (container._pz), so re-rendering a new svg into the
+ * same container (auto refresh, status changes) keeps the zoom and position.
+ * Until the user pans or zooms, the view tracks "fit": centered and scaled to
+ * the panel, re-fitting when the panel or the graph changes size.
+ *
+ *   wheel / trackpad pinch: zoom at the pointer    drag: pan
+ *   + / - buttons: zoom at the center               Fit: reset to fit
+ *   keyboard (graph focused): + - 0 and arrow keys
+ */
+function panZoom(container) {
+  if (container._pz) return container._pz;
+  container.classList.add('pz');
+  container.tabIndex = 0;
+  container.setAttribute('aria-label', 'Graph: drag to pan, scroll to zoom');
+  container.innerHTML = `<div class="pz-stage"></div>
+    <div class="pz-ctl" aria-label="zoom controls">
+      <button class="small" data-z="out" title="Zoom out (-)">&minus;</button>
+      <span class="pz-level" title="Zoom level"></span>
+      <button class="small" data-z="in" title="Zoom in (+)">+</button>
+      <button class="small" data-z="fit" title="Fit to panel (0)">Fit</button>
+    </div>`;
+  const pz = container._pz = { s: 1, tx: 0, ty: 0, user: false, dragged: false };
+  const stage = $('.pz-stage', container);
+
+  const zoomAt = (x, y, factor) => {
+    if (!$('svg', stage)) return;
+    const s2 = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, pz.s * factor));
+    pz.tx = x - (x - pz.tx) * (s2 / pz.s);
+    pz.ty = y - (y - pz.ty) * (s2 / pz.s);
+    pz.s = s2;
+    pz.user = true;
+    applyView(container);
+  };
+  const zoomCenter = f => zoomAt(container.clientWidth / 2, container.clientHeight / 2, f);
+  const pan = (dx, dy) => { pz.tx += dx; pz.ty += dy; pz.user = true; applyView(container); };
+  const fit = () => { pz.user = false; applyView(container); };
+  pz.fit = fit;
+
+  container.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = container.getBoundingClientRect();
+    /* trackpad pinch arrives as ctrl+wheel with small deltas */
+    const k = e.ctrlKey ? 0.01 : 0.0015;
+    zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * k));
+  }, { passive: false });
+
+  /* drag to pan; a drag of more than a few px suppresses the click so that
+   * panning across a node does not select it
+   */
+  let drag = null;
+  container.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || e.target.closest('.pz-ctl')) return;
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, tx: pz.tx, ty: pz.ty, moved: false };
+  });
+  container.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      container.setPointerCapture(e.pointerId);
+      container.classList.add('dragging');
+    }
+    pz.tx = drag.tx + dx;
+    pz.ty = drag.ty + dy;
+    pz.user = true;
+    applyView(container);
+  });
+  const endDrag = e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (drag.moved) {
+      pz.dragged = true;
+      setTimeout(() => { pz.dragged = false; }, 0);
+    }
+    container.classList.remove('dragging');
+    drag = null;
+  };
+  container.addEventListener('pointerup', endDrag);
+  container.addEventListener('pointercancel', endDrag);
+  container.addEventListener('click', e => {
+    if (pz.dragged) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+
+  $$('[data-z]', container).forEach(b => b.addEventListener('click', e => {
+    e.stopPropagation();
+    if (b.dataset.z === 'in') zoomCenter(1.25);
+    if (b.dataset.z === 'out') zoomCenter(1 / 1.25);
+    if (b.dataset.z === 'fit') fit();
+  }));
+  container.addEventListener('dblclick', e => {
+    if (e.target.closest('.pz-ctl, g.node')) return;
+    const r = container.getBoundingClientRect();
+    zoomAt(e.clientX - r.left, e.clientY - r.top, e.shiftKey ? 1 / 1.6 : 1.6);
+  });
+  container.addEventListener('keydown', e => {
+    const step = 40;
+    const keys = {
+      '+': () => zoomCenter(1.25), '=': () => zoomCenter(1.25), '-': () => zoomCenter(1 / 1.25),
+      0: fit, ArrowLeft: () => pan(step, 0), ArrowRight: () => pan(-step, 0),
+      ArrowUp: () => pan(0, step), ArrowDown: () => pan(0, -step),
+    };
+    if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
+  });
+
+  /* keep "fit" in sync with the panel size until the user takes over */
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => { if (!pz.user) applyView(container); }).observe(container);
+  }
+  return pz;
+}
+
+function applyView(container) {
+  const pz = container._pz;
+  const svg = pz && $('.pz-stage svg', container);
+  if (!svg) return;
+  const { w, h } = svgNaturalSize(svg);
+  /* On normally scrolling pages, size the viewer to the graph (between 220px
+   * and 60% of the window) instead of a fixed box with empty bands.  Fit
+   * pages get their height from the layout.
+   */
+  if (!fitActive() && !pz.user) {
+    const k = Math.min(MAX_FIT_ZOOM, (container.clientWidth - 16) / w);
+    const target = Math.round(Math.min(Math.max(h * k + 16, 220), window.innerHeight * 0.6));
+    if (Math.abs(container.clientHeight - target) > 1) container.style.height = `${target}px`;
+  } else if (fitActive()) {
+    container.style.height = '';
+  }
+  if (!pz.user) {
+    pz.s = fitScale(container, w, h);
+    pz.tx = (container.clientWidth - w * pz.s) / 2;
+    pz.ty = (container.clientHeight - h * pz.s) / 2;
+  }
+  svg.style.width = `${w}px`;
+  svg.style.height = `${h}px`;
+  svg.style.transform = `translate(${pz.tx}px, ${pz.ty}px) scale(${pz.s})`;
+  $('.pz-level', container).textContent = `${Math.round(pz.s * 100)}%`;
+}
+
+/* Pick the orientation that shows the graph largest in the panel (top-down
+ * wins ties, within 5%).
+ */
+async function pickRankdir(container, nodes, edges) {
+  if (!container.clientWidth || !container.clientHeight) return 'TB';
+  const v = await viz();
+  let best = 'TB', bestK = -1;
+  for (const dir of ['TB', 'LR']) {
+    const { w, h } = svgNaturalSize(v.renderSVGElement(buildDot(nodes, edges, { rankdir: dir })));
+    const k = fitScale(container, w, h);
+    if (k > bestK * 1.05) { best = dir; bestK = k; }
+  }
+  return best;
+}
+
+const LAYOUT_LABEL = { auto: 'Layout: auto', TB: 'Layout: top-down', LR: 'Layout: left-right' };
+const LAYOUT_NEXT = { auto: 'TB', TB: 'LR', LR: 'auto' };
+
+/* Render dot into a pan/zoom viewer.  Pass { resetView: true } when the graph
+ * changes shape in a way that makes the old position meaningless (layout
+ * direction changed, a different graph).
+ */
+async function renderGraph(container, dot, onNodeClick, { resetView = false } = {}) {
+  const pz = panZoom(container);
+  const stage = $('.pz-stage', container);
+  if (resetView) pz.user = false;
+  try {
+    const v = await viz();
+    const svg = v.renderSVGElement(dot);
+    stage.innerHTML = '';
+    stage.appendChild(svg);
+    applyView(container);
+    if (onNodeClick) {
+      $$('g.node', svg).forEach(g => {
+        const title = $('title', g);
+        if (!title) return;
+        g.addEventListener('click', () => onNodeClick(title.textContent));
+      });
+    }
+  } catch (e) {
+    stage.innerHTML = `<div class="pz-error"><div class="err-text">Graph rendering failed: ${esc(e.message)}</div><pre>${esc(dot)}</pre></div>`;
+  }
+}
+
+function graphLegend(run = true) {
+  const items = run
+    ? ['Pending', 'Running', 'Finished', 'Failed', 'Cancelled']
+    : [];
+  return `<div class="legend">${items.map(s =>
+    `<span><i style="background:${NODE_FILL[s]};border-color:${NODE_BORDER[s]}"></i>${s}</span>`).join('')}
+    <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5"></line></svg>stop on failure</span>
+    <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5" stroke-dasharray="4 3"></line></svg>continue on failure</span></div>`;
+}
+
+/* ---------------------------------------------------------------- chart */
+
+function throughputChart(el, rows) {
+  /* height follows the panel in the fit layout (minus the legend), else 180 */
+  const fitH = fitActive() ? el.clientHeight - 30 : 0;
+  const W = Math.max(320, Math.round(el.clientWidth || 720)), H = Math.max(70, Math.min(320, fitH || 180)), padL = 34, padR = 8, padT = 10, padB = 22;
+  const max = Math.max(1, ...rows.map(r => r.finished + r.failed));
+  const n = rows.length;
+  const bw = (W - padL - padR) / n;
+  const y = v => padT + (H - padT - padB) * (1 - v / max);
+  const ticks = [0, Math.ceil(max / 2), max];
+  let bars = '';
+  rows.forEach((r, i) => {
+    const x = padL + i * bw + 1;
+    const w = Math.max(1, bw - 2);
+    const yf = y(r.finished);
+    const hf = (H - padB) - yf;
+    if (r.finished > 0) bars += `<rect x="${x}" y="${yf}" width="${w}" height="${hf}" rx="1.5" fill="var(--series-1)"></rect>`;
+    if (r.failed > 0) {
+      const top = y(r.finished + r.failed);
+      const h = Math.max(1, yf - top - (r.finished > 0 ? 2 : 0));
+      bars += `<rect x="${x}" y="${top}" width="${w}" height="${h}" rx="1.5" fill="var(--critical)"></rect>`;
+    }
+    bars += `<rect class="hit" data-i="${i}" x="${padL + i * bw}" y="${padT}" width="${bw}" height="${H - padT - padB}" fill="transparent"></rect>`;
+  });
+  const grid = ticks.map(t => `<line x1="${padL}" x2="${W - padR}" y1="${y(t)}" y2="${y(t)}" stroke="var(--border)" stroke-width="1"></line>
+    <text x="${padL - 6}" y="${y(t) + 4}" text-anchor="end" font-size="10" fill="var(--text-2)">${t}</text>`).join('');
+  const lbl = i => new Date(rows[i].minute).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const xl = [[0, 'start'], [Math.floor(n / 2), 'middle'], [n - 1, 'end']].map(([i, anchor]) =>
+    `<text x="${anchor === 'start' ? padL : anchor === 'end' ? W - padR : padL + i * bw + bw / 2}" y="${H - 6}" text-anchor="${anchor}" font-size="10" fill="var(--text-2)">${lbl(i)}</text>`).join('');
+  el.innerHTML = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" style="height:${H}px" role="img" aria-label="Tasks completed per minute, last hour">${grid}${bars}${xl}</svg><div class="tip"></div></div>
+    <div class="legend"><span><i style="background:var(--series-1)"></i>Finished</span><span><i style="background:var(--critical)"></i>Failed</span></div>`;
+  const tip = $('.tip', el);
+  const chart = $('.chart', el);
+  $$('rect.hit', el).forEach(r => {
+    r.addEventListener('mousemove', ev => {
+      const d = rows[Number(r.dataset.i)];
+      tip.innerHTML = `<b>${lbl(Number(r.dataset.i))}</b><br>Finished: ${d.finished}<br>Failed: ${d.failed}`;
+      tip.style.display = 'block';
+      const b = chart.getBoundingClientRect();
+      tip.style.left = Math.min(ev.clientX - b.left + 12, b.width - 120) + 'px';
+      tip.style.top = (ev.clientY - b.top - 10) + 'px';
+    });
+    r.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  });
+}
+
+/* ---------------------------------------------------------------- pages */
+
+const app = () => $('#app');
+
+function head(title, extra = '', crumbs = '') {
+  return `${crumbs ? `<div class="crumbs">${crumbs}</div>` : ''}<div class="page-head"><h1>${esc(title)}</h1><div class="grow"></div>${extra}</div>`;
+}
+
+function errorBox(e) {
+  return `<div class="card"><div class="err-text">${esc(e.message)}</div></div>`;
+}
+
+/* ---------- dashboard */
+
+async function pageDashboard() {
+  /* fit-to-window: orchestrator | tiles on top, chart | workers in the
+     middle, recent runs fills the rest with as many rows as fit */
+  app().classList.add('fit');
+  app().innerHTML = head('Dashboard', refreshToggle()) + `
+    <div class="dash-grid fit-body">
+      <div id="orch" class="card fill dash-orch"></div>
+      <div id="tiles" class="tiles dash-tiles"></div>
+      <div class="card fill"><h2>Task throughput (last hour, per minute)</h2><div id="chart" class="scroll chart-box"></div></div>
+      <div class="card fill"><h2>Active workers<span class="grow"></span><a href="#/targets">all</a></h2><div id="workers" class="scroll nowrap"></div></div>
+      <div class="card fill dash-recent"><h2>Recent flow runs<span class="grow"></span><a href="#/runs">all runs</a></h2><div id="recent" class="scroll nowrap"></div></div>
+    </div>`;
+  bindRefreshToggle();
+
+  /* rows that fit in a panel: measured row height (first estimate 31px) */
+  let rowH = 0;
+  const fitRows = (box, fallback) => {
+    if (!fitActive()) return fallback;
+    const th = $('thead', box);
+    const headH = th ? th.getBoundingClientRect().height : 30;
+    return Math.max(2, Math.floor((box.clientHeight - headH - 2) / (rowH || 31)));
+  };
+
+  const load = async () => {
+    try {
+      const [srv, dash, thr, workers, recent] = await Promise.all([
+        api.get('server_info'),
+        api.get('dashboard'),
+        api.get('task_throughput'),
+        api.get('workers', { task_id: 'not.is.null', order: 'running_since.asc', limit: fitRows($('#workers'), 15) }),
+        api.get('flow_runs', { order: 'flow_id.desc', limit: fitRows($('#recent'), 10) }),
+      ]);
+      renderOrchestrator($('#orch'), srv[0], load);
+      const d = dash[0];
+      const tiles = [
+        ['Flows running', d.flows_running], ['Flows started 24h', d.flows_started_24h],
+        ['Flows failed 24h', d.flows_failed_24h, d.flows_failed_24h > 0],
+        ['Tasks done 1h', d.tasks_processed_1h], ['Tasks failed 1h', d.tasks_failed_1h, d.tasks_failed_1h > 0],
+        ['Tasks pending', d.tasks_pending], ['Tasks running', d.tasks_running], ['Tasks yielded', d.tasks_yielded],
+      ];
+      $('#tiles').innerHTML = tiles.map(([l, v, bad]) =>
+        `<div class="tile"><div class="label">${esc(l)}</div><div class="value ${bad ? 'bad' : ''}">${esc(v)}</div></div>`).join('');
+      throughputChart($('#chart'), thr);
+      $('#workers').innerHTML = table(workers, [
+        { key: 'slot', label: 'Slot', cls: 'num' },
+        { key: 'target', label: 'Target' },
+        { label: 'Task', render: r => `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` },
+        { key: 'running_for_pretty', label: 'Running for' },
+        { label: 'Query', cls: 'trunc mono', render: r => `<span title="${esc(r.query)}">${esc(r.query)}</span>` },
+      ], { empty: 'No tasks are running.' });
+      $('#recent').innerHTML = runsTable(recent);
+      bindRows($('#recent'), recent, r => { location.hash = `#/runs/${r.flow_id}`; });
+      /* first render: measure the real row height and refit once */
+      const tr = $('tbody tr', $('#recent'));
+      if (tr && fitActive()) {
+        const h = tr.getBoundingClientRect().height;
+        if (Math.abs(h - rowH) > 0.5) { rowH = h; load(); }
+      }
+    } catch (e) {
+      $('#orch').innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
+    }
+  };
+  await load();
+  every(5000, load);
+  onResize(load);
+}
+
+function renderOrchestrator(el, s, reload) {
+  if (!s) { el.innerHTML = '<div class="muted">No orchestrator information.</div>'; return; }
+  const running = !!s.server_pid;
+  const btns = [];
+  if (can.operate() && running) {
+    btns.push(s.paused
+      ? '<button class="primary" data-act="resume">Resume</button>'
+      : '<button data-act="pause">Pause</button>');
+  }
+  if (can.admin()) {
+    btns.push(running
+      ? '<button class="danger" data-act="stop">Stop</button>'
+      : '<button class="primary" data-act="start">Start</button>');
+  }
+  el.innerHTML = `<h2>Orchestrator ${badge(s.status)}<span class="grow"></span><span class="actions">${btns.join('')}</span></h2>
+    <dl class="kv">
+      <dt>PID</dt><dd>${esc(s.server_pid ?? '-')} ${s.uptime ? `<span class="muted">up ${esc(String(s.uptime).split('.')[0])}</span>` : ''}</dd>
+      <dt>Workers</dt><dd>${esc(s.running_workers)} busy / ${esc(s.workers)} slots</dd>
+      <dt>Tasks</dt><dd>${esc(s.pending_tasks)} pending, ${esc(s.running_tasks)} running, ${esc(s.yielded_tasks)} yielded</dd>
+      <dt>Loop time</dt><dd>${esc(s.loop_time_recent || s.loop_time || '-')}${s.loop_timing ? ` <span class="muted mono" style="font-size:11.5px" title="microseconds per loop segment">[${Object.entries(s.loop_timing).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(' · ')}]</span>` : ''}${s.tasks_per_sec !== null && s.tasks_per_sec !== undefined ? ` <span class="muted">(${esc(s.tasks_per_sec)} tasks/sec)</span>` : ''}</dd>
+      ${s.longest_running_task_id ? `<dt>Longest task</dt><dd><a href="#/tasks/${s.longest_running_task_id}">#${s.longest_running_task_id}</a> for ${esc(s.longest_running_task_duration)}</dd>` : ''}
+      <dt>Last message</dt><dd class="mono">${esc(s.last_message)}</dd>
+    </dl>`;
+  $$('[data-act]', el).forEach(b => b.onclick = () => {
+    const a = b.dataset.act;
+    if (a === 'pause') act(() => api.rpc('pause_orchestrator'), 'Pause requested', reload);
+    if (a === 'resume') act(() => api.rpc('resume_orchestrator'), 'Resume requested', reload);
+    if (a === 'stop') confirmDialog('Stop orchestrator',
+      'The orchestrator will exit at the end of its current cycle. Running tasks are left as they are and will be presumed failed on next startup. If a pg_cron watchdog is configured it will restart the orchestrator.',
+      'Stop', async () => { await api.rpc('stop_orchestrator'); toast('Stop requested'); setTimeout(reload, 1500); });
+    if (a === 'start') modal(`<h3>Start orchestrator</h3>
+      <div class="muted">Launches <code>CALL async.main()</code> in a detached background session. For production, prefer a pg_cron watchdog.</div>
+      <label><input type="checkbox" name="force"> Force (terminate any orchestrator holding the lock)</label>
+      <div class="form-error err-text"></div>
+      <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="primary" value="ok">Start</button></div>`,
+      async fd => {
+        const r = await api.rpc('start_orchestrator', { _force: fd.get('force') === 'on' });
+        toast(r);
+        setTimeout(reload, 2500);
+      });
+  });
+}
+
+/* ---------- flow runs */
+
+function runsTable(rows) {
+  return table(rows, [
+    { label: 'ID', cls: 'num', render: r => `<a href="#/runs/${r.flow_id}">${r.flow_id}</a>` },
+    { label: 'Flow', render: r => `<a href="#/flows/${encodeURIComponent(r.flow)}">${esc(r.flow)}</a>` },
+    { label: 'Status', render: r => badge(r.status) },
+    { label: 'Nodes', render: r => `${r.count_finished_nodes}/${r.count_nodes}${r.count_failed_nodes ? ` <span class="err-text">(${r.count_failed_nodes} failed)</span>` : ''}` },
+    { label: 'Started', render: r => timeCell(r.created) },
+    { key: 'run_time', label: 'Run time' },
+    { label: 'Arguments', cls: 'trunc mono', render: r => esc(shortJson(r.arguments)) },
+    { label: 'First error', cls: 'trunc', render: r => r.first_error ? `<span class="err-text" title="${esc(r.first_error)}">${esc(r.first_error.split('\n')[0])}</span>` : '' },
+  ], { onRow: true, empty: 'No flow runs match.' });
+}
+
+async function pageRuns(query) {
+  const q = new URLSearchParams(query);
+  let limit = 50;
+  let offset = Number(q.get('offset') || 0);
+  let configs = [];
+  try { configs = await api.get('flow_configs', { select: 'flow', order: 'flow' }); } catch { /* ignore */ }
+
+  app().classList.add('fit');
+  app().innerHTML = head('Flow runs', `${refreshToggle()}${can.operate() ? '<button class="primary" id="newrun">Run a flow</button>' : ''}`) + `
+    <div class="card fill fit-body runs-body">
+      <div class="filters">
+        <label>Flow <select id="f-flow"><option value="">all</option>${configs.map(c => `<option ${q.get('flow') === c.flow ? 'selected' : ''}>${esc(c.flow)}</option>`).join('')}</select></label>
+        <label>Status <select id="f-status"><option value="">any</option>${['Running', 'Finished', 'Failed', 'Cancelled'].map(s => `<option ${q.get('status') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+        <label>Flow ID <input id="f-id" type="number" style="width:110px" value="${esc(q.get('id') || '')}"></label>
+        <label><input type="checkbox" id="f-top" ${q.get('top') === '1' ? 'checked' : ''}> top-level only</label>
+      </div>
+      <div id="runs-scroll" class="scroll nowrap"></div>
+      <div id="runs-pager"></div>
+    </div>`;
+  bindRefreshToggle();
+
+  /* rows that fit in the panel: measured row height, or a first estimate */
+  let rowH = 0;
+  const fitLimit = () => {
+    if (!fitActive()) return 50;
+    const box = $('#runs-scroll');
+    const th = $('thead', box);
+    const headH = th ? th.getBoundingClientRect().height : 34;
+    return Math.max(3, Math.floor((box.clientHeight - headH - 2) / (rowH || 34)));
+  };
+
+  const applyFilters = () => {
+    const p = new URLSearchParams();
+    if ($('#f-flow').value) p.set('flow', $('#f-flow').value);
+    if ($('#f-status').value) p.set('status', $('#f-status').value);
+    if ($('#f-id').value) p.set('id', $('#f-id').value);
+    if ($('#f-top').checked) p.set('top', '1');
+    location.hash = '#/runs' + (p.toString() ? '?' + p : '');
+  };
+  ['#f-flow', '#f-status', '#f-top'].forEach(s => { $(s).onchange = applyFilters; });
+  $('#f-id').onchange = applyFilters;
+  if ($('#newrun')) $('#newrun').onclick = () => runFlowDialog(null, configs.map(c => c.flow));
+
+  const load = async (refit = true) => {
+    if (refit) limit = fitLimit();
+    const params = { order: 'flow_id.desc', limit, offset };
+    if (q.get('flow')) params.flow = 'eq.' + q.get('flow');
+    if (q.get('status')) params.status = 'eq.' + q.get('status');
+    if (q.get('id')) params.flow_id = 'eq.' + q.get('id');
+    if (q.get('top') === '1') params.parent_flow_id = 'is.null';
+    try {
+      const { rows, total } = await api.get('flow_runs', params, { count: 'exact' });
+      $('#runs-scroll').innerHTML = runsTable(rows);
+      $('#runs-pager').innerHTML = pager(offset, limit, total, rows.length);
+      bindRows($('#runs-scroll'), rows, r => { location.hash = `#/runs/${r.flow_id}`; });
+      $$('[data-page]', $('#runs-pager')).forEach(b => b.onclick = () => {
+        offset = Math.max(0, offset + (b.dataset.page === 'next' ? limit : -limit));
+        load();
+      });
+      /* first render: measure the real row height and refit once */
+      const box = $('#runs-scroll');
+      const tr = $('tbody tr', box);
+      if (tr && fitActive()) {
+        const h = tr.getBoundingClientRect().height;
+        if (Math.abs(h - rowH) > 0.5) {
+          rowH = h;
+          if (fitLimit() !== limit) return load();
+        }
+        /* still overflowing (borders, rounding): drop the extra rows */
+        const over = box.scrollHeight - box.clientHeight;
+        if (over > 1 && limit > 3) {
+          limit = Math.max(3, limit - Math.ceil(over / rowH));
+          return load(false);
+        }
+      }
+    } catch (e) { $('#runs-scroll').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  };
+  await load();
+  every(5000, () => load(false));
+  onResize(() => load());
+}
+
+async function runFlowDialog(flow, flows) {
+  let nodes = [];
+  if (flow) {
+    try { nodes = await api.get('flow_config_nodes', { flow: 'eq.' + flow, select: 'node', order: 'node' }); } catch { /* ignore */ }
+  }
+  modal(`<h3>Run flow</h3>
+    <label class="field"><span>Flow</span>${flow
+      ? `<input name="flow" value="${esc(flow)}" readonly>`
+      : `<select name="flow" required><option value=""></option>${flows.map(f => `<option>${esc(f)}</option>`).join('')}</select>`}</label>
+    <label class="field"><span>Arguments (JSON, passed to every node as flow_arguments)</span><textarea name="args" rows="6">{}</textarea></label>
+    <label class="field"><span>Priority (optional, -99..99, lower runs first)</span><input name="priority" type="number" min="-99" max="99"></label>
+    ${nodes.length ? `<div class="field"><span>Only run these nodes (optional; others resolve as empty)</span><div class="checklist">${nodes.map(n => `<label><input type="checkbox" name="only" value="${esc(n.node)}">${esc(n.node)}</label>`).join('')}</div></div>` : ''}
+    <div class="form-error err-text"></div>
+    <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="primary" value="ok">Run</button></div>`,
+  async fd => {
+    let args;
+    try { args = JSON.parse(fd.get('args') || '{}'); } catch (e) { throw new Error('Arguments are not valid JSON: ' + e.message); }
+    const only = fd.getAll('only');
+    const id = await api.rpc('run_flow', {
+      _flow: fd.get('flow'), _arguments: args,
+      _only_these_nodes: only.length ? only : null,
+      _priority: fd.get('priority') === '' ? null : Number(fd.get('priority')),
+    });
+    toast(`Started flow run #${id}`);
+    location.hash = `#/runs/${id}`;
+  });
+}
+
+/* ---------- run detail */
+
+async function pageRun(id) {
+  let run;
+  try {
+    const rows = await api.get('flow_runs', { flow_id: 'eq.' + id });
+    run = rows[0];
+  } catch (e) { app().innerHTML = head(`Flow run #${id}`) + errorBox(e); return; }
+  if (!run) { app().innerHTML = head(`Flow run #${id}`) + errorBox(new Error('Not found')); return; }
+
+  const view = {
+    selected: null,
+    rankdir: localStorage.getItem('pgflow.rankdir') || 'auto',
+    taskStatus: '',
+    tab: 'nodes',
+  };
+
+  /* layout: side column (summary, arguments) | graph above a tabbed
+   * nodes / tasks panel.  On large windows it fills the viewport exactly and
+   * long content scrolls inside its own panel (see main.fit in app.css).
+   */
+  app().classList.add('fit');
+  app().innerHTML = head(`${run.flow} #${run.flow_id}`, `${refreshToggle()}<span id="run-actions" class="actions"></span>`,
+    `<a href="#/runs">Flow runs</a> / <a href="#/flows/${encodeURIComponent(run.flow)}">${esc(run.flow)}</a>`) + `
+    <div class="run-grid fit-body">
+      <div class="side">
+        <div class="card fill" id="summary"></div>
+        <div class="card fill args-card"><h2>Arguments</h2>
+          <div class="scroll"><pre id="args"></pre><div id="children"></div></div></div>
+      </div>
+      <div class="card fill"><h2>Graph<span class="grow"></span><span class="graph-tools">
+        <button class="small" id="orient">${LAYOUT_LABEL[view.rankdir] || 'Layout'}</button>
+        <button class="small" id="dot">Library graphviz</button></span></h2>
+        <div class="graph" id="graph"></div>${graphLegend()}</div>
+      <div class="card fill"><h2><span class="tabs">
+          <button data-tab="nodes" class="on">Nodes<span class="n" id="n-nodes"></span></button>
+          <button data-tab="tasks">Tasks<span class="n" id="n-tasks"></span></button></span>
+        <span id="task-filter" class="muted"></span><span class="grow"></span>
+        <select id="ts" hidden><option value="">any status</option>${['Pending', 'Running', 'Running Steps', 'Running Async', 'Finished', 'Failed', 'Cancelled'].map(s => `<option>${s}</option>`).join('')}</select></h2>
+        <div id="nodes" class="scroll nowrap"></div>
+        <div id="tasks" class="scroll nowrap" hidden></div></div>
+    </div>`;
+  bindRefreshToggle();
+
+  const showTab = tab => {
+    view.tab = tab;
+    $$('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    $('#nodes').hidden = tab !== 'nodes';
+    $('#tasks').hidden = tab !== 'tasks';
+    $('#ts').hidden = tab !== 'tasks';
+    $('#task-filter').hidden = tab !== 'tasks';
+  };
+  $$('.tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+  /* picking a node (graph or table) shows that node's tasks */
+  const selectNode = node => { view.selected = node; showTab('tasks'); load(true); };
+
+  $('#orient').onclick = () => {
+    view.rankdir = LAYOUT_NEXT[view.rankdir] || 'auto';
+    localStorage.setItem('pgflow.rankdir', view.rankdir);
+    $('#orient').textContent = LAYOUT_LABEL[view.rankdir];
+    drawGraph(true, true);
+  };
+  $('#dot').onclick = async () => {
+    const dot = await act(() => api.rpcGet('flow_graphviz', { _flow_id: id }));
+    modal(`<h3>graphviz source (flow.graphviz)</h3><pre>${esc(dot)}</pre>
+      <div class="buttons"><button value="cancel">Close</button></div>`, () => {});
+  };
+  $('#ts').onchange = () => { view.taskStatus = $('#ts').value; loadTasks(); };
+
+  let nodesCache = [];
+  let lastGraphKey = '';
+  let graphData = null;
+
+  /* draw (or just re-size) the graph from the last loaded data */
+  const drawGraph = async (force = false, resetView = false) => {
+    if (!graphData) return;
+    const { gnodes, deps } = graphData;
+    const container = $('#graph');
+    panZoom(container); /* sets up the viewport so the layout can be sized to it */
+    /* in auto layout, keep the current direction once the user has panned or
+     * zoomed, so a refresh can't flip the graph under them
+     */
+    const keep = view.rankdir === 'auto' && container._pz.user && view.autoDir;
+    const dir = view.rankdir === 'auto'
+      ? (keep ? view.autoDir : (view.autoDir = await pickRankdir(container, gnodes, deps)))
+      : view.rankdir;
+    const dot = buildDot(gnodes, deps, { rankdir: dir, selected: view.selected });
+    if (force || dot !== lastGraphKey) {
+      lastGraphKey = dot;
+      await renderGraph(container, dot, selectNode, { resetView });
+    } else {
+      applyView(container);
+    }
+  };
+  onResize(() => drawGraph());
+
+  const renderActions = () => {
+    const b = [];
+    if (can.operate()) {
+      if (!run.complete) {
+        b.push('<button data-a="prio">Set priority</button>');
+        b.push('<button class="danger" data-a="cancel">Cancel run</button>');
+      } else {
+        b.push('<button class="primary" data-a="rerun">Re-run</button>');
+      }
+    }
+    $('#run-actions').innerHTML = b.join('');
+    $$('[data-a]', $('#run-actions')).forEach(btn => btn.onclick = () => {
+      const a = btn.dataset.a;
+      if (a === 'cancel') confirmDialog('Cancel flow run', `Cancel run #${id} of <b>${esc(run.flow)}</b>? Running synchronous tasks are cancelled and child flows are cancelled too.`,
+        'Cancel run', async () => { await api.rpc('cancel_flow', { _flow_id: id }); toast('Cancelled'); load(true); });
+      if (a === 'rerun') confirmDialog('Re-run flow', `Start a new run of <b>${esc(run.flow)}</b> with the same arguments?`, 'Re-run',
+        async () => { const nid = await api.rpc('rerun_flow', { _flow_id: id }); toast(`Started run #${nid}`); location.hash = `#/runs/${nid}`; }, false);
+      if (a === 'prio') modal(`<h3>Set priority</h3>
+        <div class="muted">Applies to all unfinished tasks of this run and its child flows. Lower values run first.</div>
+        <label class="field"><span>Priority (-99..99)</span><input name="p" type="number" min="-99" max="99" required value="${esc(run.force_priority ?? 0)}"></label>
+        <div class="form-error err-text"></div>
+        <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="primary" value="ok">Apply</button></div>`,
+        async fd => { await api.rpc('set_flow_priority', { _flow_id: id, _priority: Number(fd.get('p')) }); toast('Priority updated'); load(true); });
+    });
+  };
+
+  const renderSummary = () => {
+    $('#summary').innerHTML = `<h2>Run ${badge(run.status)}</h2><div class="scroll"><dl class="kv">
+      <dt>Flow</dt><dd><a href="#/flows/${encodeURIComponent(run.flow)}">${esc(run.flow)}</a></dd>
+      <dt>Started</dt><dd>${esc(fmtTime(run.created))}</dd>
+      <dt>Finished</dt><dd>${esc(fmtTime(run.processed) || '-')}</dd>
+      <dt>Run time</dt><dd>${esc(run.run_time)}</dd>
+      <dt>Nodes</dt><dd>${run.count_finished_nodes} finished, ${run.count_failed_nodes} failed, ${run.count_nodes} total</dd>
+      ${run.force_priority !== null ? `<dt>Priority</dt><dd>${esc(run.force_priority)}</dd>` : ''}
+      ${run.only_these_nodes ? `<dt>Only nodes</dt><dd>${esc(run.only_these_nodes.join(', '))}</dd>` : ''}
+      ${run.parent_flow_id ? `<dt>Parent</dt><dd><a href="#/runs/${run.parent_flow_id}">flow #${run.parent_flow_id}</a> (task <a href="#/tasks/${run.parent_task_id}">#${run.parent_task_id}</a>)</dd>` : ''}
+      ${run.first_error ? `<dt>First error</dt><dd><pre class="err-text">${esc(run.first_error)}</pre></dd>` : ''}
+    </dl></div>`;
+    $('#args').textContent = json(run.arguments);
+  };
+
+  const loadTasks = async () => {
+    const params = { flow_id: 'eq.' + id, order: 'task_id.desc', limit: 500 };
+    if (view.selected) params.node = 'eq.' + view.selected;
+    if (view.taskStatus) params.status = 'eq.' + view.taskStatus;
+    $('#task-filter').innerHTML = view.selected ? `node <b>${esc(view.selected)}</b> <button class="small" id="clearsel">clear</button>` : '';
+    if ($('#clearsel')) $('#clearsel').onclick = () => { view.selected = null; load(true); };
+    try {
+      const tasks = await api.get('flow_run_tasks', params);
+      $('#n-tasks').textContent = tasks.length >= 500 ? '500+' : tasks.length;
+      $('#tasks').innerHTML = table(tasks, [
+        { label: 'Task', cls: 'num', render: r => `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` },
+        { key: 'type', label: 'Type' },
+        { key: 'node', label: 'Node' },
+        { label: 'Status', render: r => badge(r.status) },
+        { label: 'Step args', cls: 'trunc mono', render: r => r.type === 'Step' ? esc(shortJson(r.step_arguments)) : '' },
+        { key: 'started', label: 'Started' },
+        { key: 'run_time', label: 'Run time' },
+        { label: 'Error', cls: 'trunc', render: r => r.processing_error ? `<span class="err-text" title="${esc(r.processing_error)}">${esc(r.processing_error.split('\n')[0])}</span>` : '' },
+        { label: '', render: r => !can.operate() || r.complete ? '' : [
+          String(r.status).startsWith('Running') ? `<button class="small" data-fin="${r.task_id}">finish</button> <button class="small" data-fail="${r.task_id}">fail</button>` : '',
+          r.type === 'Step' ? `<button class="small" data-prio="${r.task_id}">priority</button>` : ''].join(' ') },
+      ], { onRow: true, empty: 'No tasks yet.' });
+      bindRows($('#tasks'), tasks, r => { location.hash = `#/tasks/${r.task_id}`; });
+      $$('[data-fin], [data-fail]', $('#tasks')).forEach(b => b.onclick = () => {
+        const failed = 'fail' in b.dataset;
+        const tid = Number(b.dataset.fin || b.dataset.fail);
+        confirmDialog(`${failed ? 'Fail' : 'Finish'} task #${tid}`,
+          `Resolve this task as if its asynchronous callback had reported ${failed ? 'failure' : 'success'}?`,
+          failed ? 'Fail task' : 'Finish task',
+          async () => { await api.rpc('finish_tasks', { _task_ids: [tid], _failed: failed }); toast('Done'); setTimeout(() => load(true), 800); }, failed);
+      });
+      $$('[data-prio]', $('#tasks')).forEach(b => b.onclick = () => modal(`<h3>Step priority (task #${b.dataset.prio})</h3>
+        <label class="field"><span>Priority (-99..99)</span><input name="p" type="number" min="-99" max="99" required value="0"></label>
+        <div class="form-error err-text"></div>
+        <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="primary" value="ok">Apply</button></div>`,
+        async fd => { await api.rpc('set_step_priority', { _flow_id: id, _task_id: Number(b.dataset.prio), _priority: Number(fd.get('p')) }); toast('Priority updated'); }));
+    } catch (e) { $('#tasks').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  };
+
+  const load = async (force = false) => {
+    try {
+      const [runs, nodes, deps, children] = await Promise.all([
+        api.get('flow_runs', { flow_id: 'eq.' + id }),
+        api.get('flow_run_nodes', { flow_id: 'eq.' + id, order: 'node' }),
+        api.get('flow_run_dependencies', { flow_id: 'eq.' + id }),
+        api.get('flow_runs', { parent_flow_id: 'eq.' + id, order: 'flow_id', limit: 200, select: 'flow_id,flow,status,run_time' }),
+      ]);
+      run = runs[0];
+      nodesCache = nodes;
+      renderSummary();
+      renderActions();
+
+      $('#n-nodes').textContent = nodes.length;
+      $('#children').innerHTML = children.length ? `<h2 style="margin-top:12px">Child flows (${children.length})</h2>` +
+        children.map(c => `<a href="#/runs/${c.flow_id}">#${c.flow_id}</a> ${badge(c.status)}`).join(' ') : '';
+
+      const gnodes = nodes.map(n => ({
+        node: n.node, status: n.status,
+        lines: [n.target,
+          n.steps > 0 ? `steps: ${n.steps_finished}/${n.steps} done${n.steps_failed ? `, ${n.steps_failed} failed` : ''}${n.steps_running ? `, ${n.steps_running} running` : ''}` : null,
+          n.run_time || null],
+      }));
+      graphData = { gnodes, deps };
+      await drawGraph(force);
+
+      $('#nodes').innerHTML = table(nodes, [
+        { key: 'node', label: 'Node', render: r => `<b>${esc(r.node)}</b>` },
+        { key: 'target', label: 'Target' },
+        { label: 'Status', render: r => badge(r.status) },
+        { label: 'Steps', render: r => r.steps ? `${r.steps_finished}/${r.steps}${r.steps_failed ? ` <span class="err-text">${r.steps_failed} failed</span>` : ''}${r.steps_running ? ` <span class="muted">${r.steps_running} running</span>` : ''}` : '<span class="muted">-</span>' },
+        { label: 'Started', render: r => timeCell(r.started) },
+        { label: 'Finished', render: r => timeCell(r.finished) },
+        { key: 'run_time', label: 'Run time' },
+        { label: '', render: r => (can.operate() && run.complete && ['Finished', 'Failed'].includes(r.status))
+          ? `<button class="small" data-restart="${esc(r.node)}">Restart from here</button>` : '' },
+      ], { onRow: true });
+      bindRows($('#nodes'), nodes, r => selectNode(r.node));
+      $$('[data-restart]', $('#nodes')).forEach(b => b.onclick = () => confirmDialog('Restart from node',
+        `Re-run node <b>${esc(b.dataset.restart)}</b> and reset every node downstream of it in run #${id}?`,
+        'Restart', async () => { await api.rpc('restart_flow', { _flow_id: id, _node: b.dataset.restart }); toast('Restarted'); load(true); }, false));
+
+      await loadTasks();
+    } catch (e) { toast(e.message, true); }
+  };
+  await load(true);
+  every(4000, () => { if (!run.complete || nodesCache.some(n => n.in_progress)) load(); });
+}
+
+/* ---------- flow configs */
+
+async function pageFlows() {
+  /* fit layout: the grid scrolls inside its panel, header row stays put */
+  app().classList.add('fit');
+  app().innerHTML = head('Flows', `${refreshToggle()}${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
+    '<div class="card fill fit-body"><div class="scroll" id="list"></div></div>';
+  bindRefreshToggle();
+  const load = async () => {
+    try {
+      const rows = await api.get('flow_configs', { order: 'flow' });
+      const top = $('#list').scrollTop;
+      $('#list').innerHTML = table(rows, [
+        { label: 'Flow', render: r => `<a href="#/flows/${encodeURIComponent(r.flow)}"><b>${esc(r.flow)}</b></a>` },
+        { key: 'count_nodes', label: 'Nodes', cls: 'num' },
+        { key: 'count_runs', label: 'Runs', cls: 'num' },
+        { key: 'count_flows_running', label: 'Running', cls: 'num' },
+        { label: 'Last run', render: r => r.last_execution_flow_id ? `<a href="#/runs/${r.last_execution_flow_id}">#${r.last_execution_flow_id}</a> ${timeCell(r.last_execution_time)}` : '<span class="muted">never</span>' },
+        { label: 'Last result', render: r => r.last_execution_success === null ? (r.last_execution_flow_id ? badge('Running') : '') : badge(r.last_execution_success ? 'Finished' : 'Failed') },
+        { label: 'Last error', cls: 'trunc', render: r => r.last_error_message ? `<span class="err-text" title="${esc(r.last_error_message)}">${esc(r.last_error_message.split('\n')[0])}</span>` : '' },
+        { label: '', render: r => can.operate() ? `<button class="small" data-run="${esc(r.flow)}">Run</button>` : '' },
+      ], { onRow: true, empty: 'No flows configured yet.' });
+      $('#list').scrollTop = top;
+      bindRows($('#list'), rows, r => { location.hash = `#/flows/${encodeURIComponent(r.flow)}`; });
+      $$('[data-run]', $('#list')).forEach(b => b.onclick = () => runFlowDialog(b.dataset.run));
+    } catch (e) { $('#list').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  };
+  await load();
+  every(10000, load);
+}
+
+function configGraphData(cfg) {
+  const nodes = (cfg.nodes || []).map(n => ({
+    node: n.node,
+    lines: [n.target || '(no target)',
+      n.routine || n.node_routine ? `routine: ${n.node_routine || n.routine}` : null,
+      n.step_routine ? `steps: ${n.step_routine}` : null,
+      n.steps && n.steps.length ? `${n.steps.length} static step(s)` : null,
+      n.steps_to_flow ? `steps -> flow ${n.steps_to_flow}` : null,
+      n.empty ? 'empty node' : null],
+  }));
+  const edges = [];
+  for (const n of cfg.nodes || []) {
+    for (const d of n.dependencies || []) {
+      edges.push({ parent: d.parent, child: n.node, continue_on_failure: !!d.continue_on_failure });
+    }
+  }
+  return { nodes, edges };
+}
+
+async function pageFlow(name) {
+  let cfg;
+  try { cfg = await api.rpcGet('flow_config', { _flow: name }); } catch (e) { app().innerHTML = head(name) + errorBox(e); return; }
+  if (!cfg) { app().innerHTML = head(name) + errorBox(new Error('Flow not found')); return; }
+  const btns = [];
+  if (can.operate()) btns.push('<button class="primary" id="run">Run</button>');
+  if (can.admin()) btns.push(`<a class="btn" href="#/flows/${encodeURIComponent(name)}/edit">Edit</a>`);
+
+  app().innerHTML = head(name, `<span class="actions">${btns.join('')}</span>`, '<a href="#/flows">Flows</a>') + `
+    <div class="card"><h2>Dependency graph<span class="grow"></span><button class="small" id="orient">Rotate</button></h2><div class="graph" id="graph"></div>${graphLegend(false)}</div>
+    <div class="card"><h2>Nodes</h2><div id="nodes"></div></div>
+    <div class="split">
+      <div class="card"><h2>Recent runs<span class="grow"></span><a href="#/runs?flow=${encodeURIComponent(name)}">all</a></h2><div id="runs"></div></div>
+      <div class="card"><h2>Configuration JSON</h2><pre>${esc(json(cfg))}</pre></div>
+    </div>`;
+  if ($('#run')) $('#run').onclick = () => runFlowDialog(name);
+
+  let rankdir = localStorage.getItem('pgflow.rankdir') === 'LR' ? 'LR' : 'TB';
+  let selected = null;
+  const g = configGraphData(cfg);
+  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(g.nodes, g.edges, { rankdir, selected }), n => { selected = n; draw(); highlight(); }, { resetView });
+  $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
+  draw();
+
+  const nodes = await api.get('flow_config_nodes', { flow: 'eq.' + name, order: 'node' });
+  $('#nodes').innerHTML = table(nodes, [
+    { key: 'node', label: 'Node', render: r => `<b>${esc(r.node)}</b>` },
+    { key: 'target', label: 'Target' },
+    { label: 'Routine', cls: 'mono', render: r => esc(r.node_routine || r.routine || r.node) },
+    { label: 'Step routine', cls: 'mono', render: r => esc(r.step_routine || (r.static_steps ? (r.routine || r.node) : '')) },
+    { key: 'static_steps', label: 'Static steps', cls: 'num' },
+    { label: 'Options', render: r => [r.empty && 'empty', r.synchronous && 'synchronous', !r.all_steps_must_complete && 'steps may fail', r.steps_to_flow && `steps→${r.steps_to_flow}`, r.priority !== null && `priority ${r.priority}`, r.track_yielded && r.track_yielded !== 'steps' && `track yielded: ${r.track_yielded}`].filter(Boolean).map(esc).join(', ') },
+    { label: 'Timeouts', render: r => [r.node_timeout && `node ${r.node_timeout}`, r.step_timeout && `step ${r.step_timeout}`].filter(Boolean).map(esc).join(', ') },
+  ], { rowKey: 'node' });
+  const highlight = () => $$('#nodes tbody tr').forEach(tr => { tr.style.outline = tr.dataset.key === selected ? '2px solid var(--accent)' : ''; });
+
+  const runs = await api.get('flow_runs', { flow: 'eq.' + name, order: 'flow_id.desc', limit: 10, select: 'flow_id,status,created,run_time' });
+  $('#runs').innerHTML = table(runs, [
+    { label: 'ID', render: r => `<a href="#/runs/${r.flow_id}">#${r.flow_id}</a>` },
+    { label: 'Status', render: r => badge(r.status) },
+    { label: 'Started', render: r => timeCell(r.created) },
+    { key: 'run_time', label: 'Run time' },
+  ], { onRow: true, empty: 'Never run.' });
+  bindRows($('#runs'), runs, r => { location.hash = `#/runs/${r.flow_id}`; });
+}
+
+const FLOW_TEMPLATE = {
+  nodes: [
+    { node: 'my_extract', target: 'SELF' },
+    { node: 'my_transform', target: 'SELF', step_routine: 'my_transform_step', dependencies: [{ parent: 'my_extract' }] },
+    { node: 'my_report', target: 'SELF', dependencies: [{ parent: 'my_transform', continue_on_failure: true }] },
+  ],
+};
+
+function validateConfig(cfg) {
+  const problems = [];
+  if (!cfg || !Array.isArray(cfg.nodes) || !cfg.nodes.length) { problems.push('"nodes" must be a non-empty array'); return problems; }
+  const names = new Set();
+  const re = /^[a-z]+[a-z_0-9]*\.?[a-z_0-9]*$/;
+  for (const n of cfg.nodes) {
+    if (!n.node) { problems.push('every node needs a "node" name'); continue; }
+    if (!re.test(n.node)) problems.push(`node name "${n.node}" must be lowercase [a-z][a-z_0-9]* (optionally schema.name)`);
+    if (names.has(n.node)) problems.push(`duplicate node "${n.node}"`);
+    names.add(n.node);
+    if (!n.target) problems.push(`node "${n.node}" has no target`);
+  }
+  const children = {};
+  for (const n of cfg.nodes) {
+    for (const d of n.dependencies || []) {
+      if (!names.has(d.parent)) problems.push(`node "${n.node}" depends on unknown node "${d.parent}"`);
+      (children[d.parent] = children[d.parent] || []).push(n.node);
+    }
+  }
+  /* cycle detection */
+  const color = {};
+  const visit = (v, path) => {
+    if (color[v] === 1) { problems.push(`dependency cycle: ${[...path, v].join(' -> ')}`); return true; }
+    if (color[v] === 2) return false;
+    color[v] = 1;
+    for (const c of children[v] || []) if (visit(c, [...path, v])) return true;
+    color[v] = 2;
+    return false;
+  };
+  for (const v of names) if (visit(v, [])) break;
+  return problems;
+}
+
+async function pageFlowEdit(name) {
+  const isNew = !name;
+  let cfg = FLOW_TEMPLATE;
+  let targets = [];
+  try {
+    if (!isNew) cfg = await api.rpcGet('flow_config', { _flow: name });
+    targets = (await api.get('targets', { select: 'target', order: 'target' })).map(t => t.target);
+  } catch (e) { app().innerHTML = head('Edit flow') + errorBox(e); return; }
+
+  app().innerHTML = head(isNew ? 'New flow' : `Edit ${name}`, '',
+    `<a href="#/flows">Flows</a>${isNew ? '' : ` / <a href="#/flows/${encodeURIComponent(name)}">${esc(name)}</a>`}`) + `
+    <div class="split">
+      <div class="card">
+        ${isNew ? '<label class="field" style="display:flex;flex-direction:column;gap:4px;margin-bottom:10px"><span class="muted">Flow name</span><input id="fname" placeholder="my_flow" pattern="[a-z][a-z_0-9]*"></label>' : ''}
+        <h2>Configuration (JSON)</h2>
+        <textarea id="cfg" rows="28" spellcheck="false"></textarea>
+        <div id="problems" class="err-text" style="margin-top:8px"></div>
+        <div class="filters" style="margin-top:10px">
+          <label><input type="checkbox" id="append"> append (merge into existing configuration instead of replacing)</label>
+          <div class="grow" style="flex:1"></div>
+          <button class="primary" id="save">Save configuration</button>
+        </div>
+      </div>
+      <div>
+        <div class="card"><h2>Preview</h2><div class="graph" id="graph"></div>${graphLegend(false)}</div>
+        <div class="card"><h2>Reference</h2>
+          <div class="muted" style="font-size:12.5px">
+          Each node calls a stored procedure taking <code>flow.callback_arguments_t</code>. Node fields:
+          <ul>
+          <li><code>node</code> (required) - name; default procedure to call</li>
+          <li><code>target</code> - async target to run on. Known: ${targets.map(t => `<code>${esc(t)}</code>`).join(', ')}</li>
+          <li><code>routine</code>, <code>node_routine</code>, <code>step_routine</code> - override the procedure</li>
+          <li><code>dependencies</code> - <code>[{"parent": "...", "continue_on_failure": false}]</code></li>
+          <li><code>steps</code> - static step argument objects, e.g. <code>[{"id": 1}]</code></li>
+          <li><code>all_steps_must_complete</code> (default true), <code>empty</code>, <code>synchronous</code></li>
+          <li><code>steps_to_flow</code> - each step spawns a run of this flow</li>
+          <li><code>priority</code>, <code>node_timeout</code>, <code>step_timeout</code> (intervals, e.g. "30 minutes")</li>
+          <li><code>track_yielded</code> - which yielded (async) tasks count against concurrency: <code>steps</code> (default), <code>node</code>, <code>all</code>, <code>none</code>, <code>target</code></li>
+          </ul>
+          Top level: <code>concurrency_group_routine</code> (optional). Saving without "append" removes nodes, dependencies and static steps not present in the document.
+          </div></div>
+      </div>
+    </div>`;
+  const ta = $('#cfg');
+  ta.value = json(cfg);
+  let rankdir = localStorage.getItem('pgflow.rankdir') || 'TB';
+  let timer;
+  const preview = () => {
+    let parsed;
+    try { parsed = JSON.parse(ta.value); } catch (e) { $('#problems').textContent = 'JSON: ' + e.message; return; }
+    const probs = validateConfig(parsed);
+    $('#problems').innerHTML = probs.map(esc).join('<br>');
+    const g = configGraphData(parsed);
+    const known = new Set(g.nodes.map(n => n.node));
+    renderGraph($('#graph'), buildDot(g.nodes, g.edges.filter(e => known.has(e.parent)), { rankdir }));
+  };
+  ta.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(preview, 300); });
+  ta.addEventListener('keydown', e => {
+    if (e.key === 'Tab') { e.preventDefault(); const s = ta.selectionStart; ta.setRangeText('  ', s, ta.selectionEnd, 'end'); }
+  });
+  preview();
+
+  $('#save').onclick = async () => {
+    const flow = isNew ? $('#fname').value.trim() : name;
+    if (!/^[a-z][a-z_0-9]*$/.test(flow)) { toast('Flow name must match [a-z][a-z_0-9]*', true); return; }
+    let parsed;
+    try { parsed = JSON.parse(ta.value); } catch (e) { toast('Invalid JSON: ' + e.message, true); return; }
+    const probs = validateConfig(parsed);
+    if (probs.length && !$('#append').checked) { toast('Fix the problems first:\n' + probs.join('\n'), true); return; }
+    await act(() => api.rpc('configure_flow', { _flow: flow, _configuration: parsed, _append: $('#append').checked }),
+      'Configuration saved', () => { location.hash = `#/flows/${encodeURIComponent(flow)}`; });
+  };
+}
+
+/* ---------- tasks */
+
+async function pageTasks(query) {
+  const q = new URLSearchParams(query);
+  const limit = 100;
+  let offset = 0;
+  let targets = [];
+  try { targets = (await api.get('targets', { select: 'target', order: 'target' })).map(t => t.target); } catch { /* ignore */ }
+  const selected = new Set();
+
+  /* fit layout: filters and pager fixed, the grid scrolls inside the panel */
+  app().classList.add('fit');
+  app().innerHTML = head('Tasks', `${refreshToggle()}<span class="actions">${can.admin() ? '<button id="push">Push task</button>' : ''}${can.operate() ? '<button id="finishsel" disabled>Finish selected</button><button id="failsel" disabled>Fail selected</button><button class="danger" id="cancelsel" disabled>Cancel selected</button>' : ''}</span>`) + `
+    <div class="card fill fit-body">
+      <div class="filters">
+        <label>State <select id="f-state"><option value="">any</option>${['READY', 'RUNNING', 'YIELDED', 'FINISHED'].map(s => `<option ${q.get('state') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+        <label><input type="checkbox" id="f-failed" ${q.get('failed') === '1' ? 'checked' : ''}> failed only</label>
+        <label>Target <select id="f-target"><option value="">any</option>${targets.map(t => `<option ${q.get('target') === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+        <label>Flow ID <input id="f-flow" type="number" style="width:100px" value="${esc(q.get('flow_id') || '')}"></label>
+        <label>Query contains <input id="f-q" style="width:180px" value="${esc(q.get('q') || '')}"></label>
+        <label>Source <input id="f-src" style="width:140px" value="${esc(q.get('source') || '')}"></label>
+      </div>
+      <div id="tasks" class="scroll nowrap"></div>
+      <div id="tasks-pager"></div>
+    </div>`;
+  bindRefreshToggle();
+
+  const apply = () => {
+    const p = new URLSearchParams();
+    if ($('#f-state').value) p.set('state', $('#f-state').value);
+    if ($('#f-failed').checked) p.set('failed', '1');
+    if ($('#f-target').value) p.set('target', $('#f-target').value);
+    if ($('#f-flow').value) p.set('flow_id', $('#f-flow').value);
+    if ($('#f-q').value) p.set('q', $('#f-q').value);
+    if ($('#f-src').value) p.set('source', $('#f-src').value);
+    location.hash = '#/tasks' + (p.toString() ? '?' + p : '');
+  };
+  $$('.filters select, .filters input').forEach(el => { el.onchange = apply; });
+
+  if ($('#push')) $('#push').onclick = () => modal(`<h3>Push ad-hoc task</h3>
+    <div class="notice">The query runs on the selected target with the target's credentials.</div>
+    <label class="field"><span>Target</span><select name="target" required>${targets.map(t => `<option>${esc(t)}</option>`).join('')}</select></label>
+    <label class="field"><span>Query</span><textarea name="query" rows="5" required placeholder="CALL my_procedure()"></textarea></label>
+    <label class="field"><span>Priority (0..99, lower runs first)</span><input name="priority" type="number" min="0" max="99" value="0"></label>
+    <label class="field"><span>Concurrency pool (optional; defaults to target)</span><input name="pool"></label>
+    <label class="field"><span>Timeout (optional interval, e.g. 10 minutes)</span><input name="timeout"></label>
+    <div class="form-error err-text"></div>
+    <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="primary" value="ok">Push</button></div>`,
+  async fd => {
+    const id = await api.rpc('push_task', {
+      _query: fd.get('query'), _target: fd.get('target'), _priority: Number(fd.get('priority') || 0),
+      _concurrency_pool: fd.get('pool') || null, _timeout: fd.get('timeout') || null,
+    });
+    toast(`Pushed task #${id}`);
+    location.hash = `#/tasks/${id}`;
+  });
+
+  const updateSel = () => { ['#cancelsel', '#finishsel', '#failsel'].forEach(id => { if ($(id)) $(id).disabled = selected.size === 0; }); };
+  const finishSel = failed => modal(`<h3>${failed ? 'Fail' : 'Finish'} ${selected.size} task(s)</h3>
+    <div class="muted">Resolves the tasks as if their callback had reported ${failed ? 'failure' : 'success'} (async.finish). Use this for tasks on asynchronous targets that are waiting on a callback that will never arrive. Flow nodes and runs continue accordingly.</div>
+    <label class="field"><span>Message (optional)</span><input name="msg"></label>
+    <div class="form-error err-text"></div>
+    <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="${failed ? 'danger' : 'primary'}" value="ok">${failed ? 'Fail' : 'Finish'}</button></div>`,
+  async fd => {
+    const n = await api.rpc('finish_tasks', { _task_ids: [...selected].map(Number), _failed: failed, _message: fd.get('msg') || null });
+    toast(`${n} task(s) ${failed ? 'failed' : 'finished'}`);
+    selected.clear(); updateSel(); load();
+  });
+  if ($('#finishsel')) $('#finishsel').onclick = () => finishSel(false);
+  if ($('#failsel')) $('#failsel').onclick = () => finishSel(true);
+  if ($('#cancelsel')) $('#cancelsel').onclick = () => confirmDialog('Cancel tasks',
+    `Cancel ${selected.size} task(s)? Running tasks are cancelled where possible.`, 'Cancel tasks',
+    async () => { await api.rpc('cancel_tasks', { _task_ids: [...selected].map(Number) }); toast('Cancel requested'); selected.clear(); updateSel(); load(); });
+
+  const load = async () => {
+    const params = { order: 'task_id.desc', limit, offset, select: 'task_id,state,finish_status,failed,target,concurrency_pool,priority,source,entered,run_time,query,processing_error,flow_id,node' };
+    if (q.get('state')) params.state = 'eq.' + q.get('state');
+    if (q.get('failed') === '1') params.failed = 'is.true';
+    if (q.get('target')) params.target = 'eq.' + q.get('target');
+    if (q.get('flow_id')) params.flow_id = 'eq.' + q.get('flow_id');
+    if (q.get('q')) params.query = `ilike.*${q.get('q')}*`;
+    if (q.get('source')) params.source = `ilike.*${q.get('source')}*`;
+    try {
+      const rows = await api.get('tasks', params);
+      const cols = [
+        { label: 'ID', cls: 'num', render: r => `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` },
+        { label: 'State', render: r => badge(r.state === 'FINISHED' ? (r.finish_status || 'FINISHED') : r.state, r.state === 'FINISHED' && r.failed ? 'bad' : undefined) },
+        { key: 'target', label: 'Target' },
+        { key: 'priority', label: 'Prio', cls: 'num' },
+        { label: 'Entered', render: r => timeCell(r.entered) },
+        { key: 'run_time', label: 'Run time' },
+        { label: 'Flow', render: r => r.flow_id ? `<a href="#/runs/${r.flow_id}">#${r.flow_id}</a> <span class="muted">${esc(r.node)}</span>` : '' },
+        { key: 'source', label: 'Source' },
+        { label: 'Query / error', cls: 'trunc mono', render: r => r.processing_error ? `<span class="err-text" title="${esc(r.processing_error)}">${esc(r.processing_error.split('\n')[0])}</span>` : `<span title="${esc(r.query)}">${esc(r.query)}</span>` },
+      ];
+      if (can.operate()) cols.unshift({ label: '', render: r => r.state !== 'FINISHED' ? `<input type="checkbox" data-sel="${r.task_id}" ${selected.has(String(r.task_id)) ? 'checked' : ''}>` : '' });
+      const top = $('#tasks').scrollTop;
+      $('#tasks').innerHTML = table(rows, cols, { onRow: true, empty: 'No tasks match.' });
+      $('#tasks').scrollTop = top;
+      $('#tasks-pager').innerHTML = pager(offset, limit, null, rows.length);
+      bindRows($('#tasks'), rows, r => { location.hash = `#/tasks/${r.task_id}`; });
+      $$('[data-sel]', $('#tasks')).forEach(cb => cb.onchange = () => { cb.checked ? selected.add(cb.dataset.sel) : selected.delete(cb.dataset.sel); updateSel(); });
+      $$('[data-page]', $('#tasks-pager')).forEach(b => b.onclick = () => { offset = Math.max(0, offset + (b.dataset.page === 'next' ? limit : -limit)); $('#tasks').scrollTop = 0; load(); });
+    } catch (e) { $('#tasks').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; $('#tasks-pager').innerHTML = ''; }
+  };
+  await load();
+  every(5000, load);
+}
+
+async function pageTask(id) {
+  const load = async () => {
+    let t;
+    try { t = (await api.get('tasks', { task_id: 'eq.' + id }))[0]; } catch (e) { app().innerHTML = head(`Task #${id}`) + errorBox(e); return null; }
+    if (!t) { app().innerHTML = head(`Task #${id}`) + errorBox(new Error('Task not found (it may have been purged)')); return null; }
+    const b = [];
+    if (can.operate()) {
+      if (t.state !== 'FINISHED') {
+        b.push('<button data-a="finish">Mark finished</button>');
+        b.push('<button data-a="fail">Mark failed</button>');
+        b.push('<button class="danger" data-a="cancel">Cancel</button>');
+      }
+      else if (!t.flow_id) b.push('<button data-a="restart">Restart</button>');
+    }
+    const status = t.state === 'FINISHED' ? (t.finish_status || 'FINISHED') : t.state;
+    app().innerHTML = head(`Task #${t.task_id}`, `${refreshToggle()}<span class="actions">${b.join('')}</span>`, '<a href="#/tasks">Tasks</a>') + `
+      <div class="split">
+        <div class="card"><h2>Task ${badge(status, t.state === 'FINISHED' && t.failed ? 'bad' : undefined)}</h2><dl class="kv">
+          <dt>Target</dt><dd>${esc(t.target)}</dd>
+          <dt>Concurrency pool</dt><dd>${esc(t.concurrency_pool)}</dd>
+          <dt>Priority</dt><dd>${esc(t.priority)}</dd>
+          <dt>Source</dt><dd>${esc(t.source)}</dd>
+          ${t.flow_id ? `<dt>Flow</dt><dd><a href="#/runs/${t.flow_id}">run #${t.flow_id}</a>, node ${esc(t.node)}</dd>` : ''}
+          <dt>Entered</dt><dd>${esc(fmtTime(t.entered))}</dd>
+          <dt>Started</dt><dd>${esc(fmtTime(t.consumed) || '-')}</dd>
+          ${t.yielded ? `<dt>Yielded</dt><dd>${esc(fmtTime(t.yielded))}</dd>` : ''}
+          <dt>Finished</dt><dd>${esc(fmtTime(t.processed) || '-')}</dd>
+          <dt>Run time</dt><dd>${esc(t.run_time || '-')}</dd>
+          ${t.times_up ? `<dt>Times out</dt><dd>${esc(fmtTime(t.times_up))}</dd>` : ''}
+          ${t.eligible_when ? `<dt>Deferred until</dt><dd>${esc(fmtTime(t.eligible_when))}</dd>` : ''}
+          <dt>Asynchronous finish</dt><dd>${t.asynchronous_finish ? 'yes' : 'no'}</dd>
+        </dl></div>
+        <div class="card"><h2>Task data</h2><pre>${esc(json(t.task_data))}</pre></div>
+      </div>
+      <div class="card"><h2>Query</h2><pre>${esc(t.query || '(none - externally processed task)')}</pre></div>
+      ${t.processing_error ? `<div class="card"><h2>Error</h2><pre class="err-text">${esc(t.processing_error)}</pre></div>` : ''}`;
+    bindRefreshToggle();
+    $$('[data-a]').forEach(btn => btn.onclick = () => {
+      if (btn.dataset.a === 'cancel') confirmDialog('Cancel task', `Cancel task #${id}?`, 'Cancel task',
+        async () => { await api.rpc('cancel_tasks', { _task_ids: [Number(id)] }); toast('Cancel requested'); setTimeout(load, 800); });
+      if (btn.dataset.a === 'finish' || btn.dataset.a === 'fail') {
+        const failed = btn.dataset.a === 'fail';
+        modal(`<h3>Mark task #${id} ${failed ? 'failed' : 'finished'}</h3>
+          <div class="muted">Resolves the task as if its callback had reported ${failed ? 'failure' : 'success'}.</div>
+          <label class="field"><span>Message (optional)</span><input name="msg"></label>
+          <div class="form-error err-text"></div>
+          <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="${failed ? 'danger' : 'primary'}" value="ok">${failed ? 'Mark failed' : 'Mark finished'}</button></div>`,
+        async fd => { await api.rpc('finish_tasks', { _task_ids: [Number(id)], _failed: failed, _message: fd.get('msg') || null }); toast('Done'); setTimeout(load, 800); });
+      }
+      if (btn.dataset.a === 'restart') confirmDialog('Restart task', `Put task #${id} back on the queue?`, 'Restart',
+        async () => { await api.rpc('restart_task', { _task_id: Number(id) }); toast('Restarted'); setTimeout(load, 800); }, false);
+    });
+    return t;
+  };
+  const t = await load();
+  every(4000, async () => { if ($('#modal').open) return; const cur = await api.get('tasks', { task_id: 'eq.' + id, select: 'state' }); if (cur[0] && t && cur[0].state !== 'FINISHED') load(); });
+}
+
+/* ---------- targets, pools, workers, configuration */
+
+async function pageTargets() {
+  app().innerHTML = head('Targets & pools', `${refreshToggle()}${can.admin() ? '<button class="primary" id="editcfg">Edit configuration</button>' : ''}`) + `
+    <div class="card"><h2>Targets</h2><div id="targets"></div></div>
+    <div class="split">
+      <div class="card"><h2>Concurrency pools</h2><div id="pools"></div></div>
+      <div class="card"><h2>Orchestrator settings</h2><div id="control"></div></div>
+    </div>
+    <div class="card"><h2>Workers<span class="grow"></span><label class="refresh"><input type="checkbox" id="allw"> show idle slots</label></h2><div id="workers"></div></div>`;
+  bindRefreshToggle();
+  if ($('#editcfg')) $('#editcfg').onclick = () => { location.hash = '#/config'; };
+
+  const load = async () => {
+    try {
+      const wp = { order: 'slot' };
+      if (!$('#allw').checked) wp.task_id = 'not.is.null';
+      const [targets, pools, control, workers] = await Promise.all([
+        api.get('targets', { order: 'target' }), api.get('concurrency_pools', { order: 'concurrency_pool' }),
+        api.get('control'), api.get('workers', wp),
+      ]);
+      $('#targets').innerHTML = table(targets, [
+        { label: 'Target', render: r => `<b>${esc(r.target)}</b>${r.is_self_target ? ' <span class="muted">(internal)</span>' : r.is_builtin ? ' <span class="muted">(built-in)</span>' : ''}` },
+        { label: 'Connection', cls: 'mono trunc', render: r => `<span title="${esc(r.connection_string)}">${esc(r.connection_string)}</span>` },
+        { key: 'max_concurrency', label: 'Max', cls: 'num' },
+        { key: 'active_workers', label: 'Active', cls: 'num' },
+        { key: 'tasks_pending', label: 'Pending', cls: 'num' },
+        { key: 'tasks_running', label: 'Running', cls: 'num' },
+        { key: 'tasks_yielded', label: 'Yielded', cls: 'num' },
+        { key: 'tasks_entered_1h', label: '1h', cls: 'num' },
+        { key: 'tasks_entered_24h', label: '24h', cls: 'num' },
+        { label: 'Async finish', render: r => r.asynchronous_finish ? 'yes' : '' },
+        { key: 'default_timeout', label: 'Timeout' },
+        { key: 'flow_nodes', label: 'Flow nodes', cls: 'num' },
+        { label: '', render: r => can.admin() ? `<button class="small" data-test="${esc(r.target)}">Test</button>` : '' },
+      ]);
+      $$('[data-test]').forEach(b => b.onclick = async () => {
+        b.disabled = true;
+        const r = await act(() => api.rpc('test_target', { _target: b.dataset.test })).finally(() => { b.disabled = false; });
+        toast(`${b.dataset.test}: ${r}`, r !== 'ok');
+      });
+      $('#pools').innerHTML = table(pools, [
+        { label: 'Pool', render: r => `${esc(r.concurrency_pool)}${r.is_target_pool ? ' <span class="muted">(target)</span>' : ''}` },
+        { label: 'Usage', render: r => `<div style="display:flex;gap:8px;align-items:center"><div class="bar-fill"><div style="width:${Math.min(100, 100 * r.workers / Math.max(1, r.max_workers))}%"></div></div>${r.workers}/${r.max_workers}</div>` },
+        { key: 'pending_tasks', label: 'Pending', cls: 'num' },
+      ]);
+      const c = control[0] || {};
+      $('#control').innerHTML = `<dl class="kv">
+        ${['workers', 'idle_sleep', 'default_timeout', 'task_keep_duration', 'light_maintenance_sleep', 'heavy_maintenance_sleep', 'self_target', 'self_connection_string', 'self_concurrency', 'default_concurrency_pool_workers', 'debug_log']
+          .map(k => `<dt>${esc(k)}</dt><dd class="${k.includes('connection') ? 'mono' : ''}">${esc(c[k] ?? '')}</dd>`).join('')}
+        <dt>loop routines</dt><dd class="mono">${esc((c.loop_routines || []).join(', '))}</dd>
+        <dt>last maintenance</dt><dd>light ${timeCell(c.last_light_maintenance)}, heavy ${timeCell(c.last_heavy_maintenance)}</dd>
+      </dl>${can.admin() ? `<div style="margin-top:10px"><button class="small" id="dbg">${c.debug_log ? 'Disable' : 'Enable'} debug log</button></div>` : ''}`;
+      if ($('#dbg')) $('#dbg').onclick = () => act(() => api.rpc('set_debug_log', { _enabled: !c.debug_log }), 'Updated', load);
+      $('#workers').innerHTML = table(workers, [
+        { key: 'slot', label: 'Slot', cls: 'num' },
+        { key: 'target', label: 'Target' },
+        { label: 'Task', render: r => r.task_id ? `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` : '<span class="muted">idle</span>' },
+        { key: 'concurrency_pool', label: 'Pool' },
+        { key: 'priority', label: 'Prio', cls: 'num' },
+        { key: 'running_for_pretty', label: 'Running for' },
+        { label: 'Query', cls: 'trunc mono', render: r => `<span title="${esc(r.query)}">${esc(r.query)}</span>` },
+      ], { empty: 'No busy workers.' });
+    } catch (e) { $('#targets').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  };
+  $('#allw').onchange = load;
+  await load();
+  every(5000, load);
+}
+
+const CONTROL_FIELDS = [
+  ['workers', 'number', 'Max concurrent connections across all targets'],
+  ['idle_sleep', 'number', 'Seconds to sleep when idle'],
+  ['default_timeout', 'text', 'Default task timeout (interval)'],
+  ['task_keep_duration', 'text', 'How long finished tasks are kept (interval)'],
+  ['light_maintenance_sleep', 'text', 'Light maintenance interval'],
+  ['heavy_maintenance_sleep', 'text', 'Heavy maintenance interval'],
+  ['self_connection_string', 'text', 'Connection string the orchestrator uses to reach itself'],
+  ['self_concurrency', 'number', 'Workers reserved for internal tasks'],
+  ['default_concurrency_pool_workers', 'number', 'Default max workers for ad-hoc pools'],
+];
+
+async function pageConfig() {
+  if (!can.admin()) { app().innerHTML = head('Configuration') + errorBox(new Error('Requires the pgflow_admin role.')); return; }
+  let cfg;
+  try { cfg = await api.rpcGet('async_config'); } catch (e) { app().innerHTML = head('Configuration') + errorBox(e); return; }
+  const original = new Set((cfg.targets || []).map(t => t.target));
+
+  app().innerHTML = head('Async configuration', '<button class="primary" id="save">Save</button>', '<a href="#/targets">Targets &amp; pools</a>') + `
+    <div class="notice">This replaces the whole async configuration (async.configure). Targets or pools removed here are deleted, and <b>deleting a target also deletes its task history</b>. Targets used by flow nodes cannot be removed.</div>
+    <div class="card"><h2>Orchestrator</h2><div class="grid two" id="control"></div></div>
+    <div class="card"><h2>Targets<span class="grow"></span><button class="small" id="addt">Add target</button></h2><div id="targets"></div></div>
+    <div class="card"><h2>Extra concurrency pools<span class="grow"></span><button class="small" id="addp">Add pool</button></h2>
+      <div class="muted" style="margin-bottom:8px;font-size:12.5px">Every target already has a pool of the same name. Add pools here to throttle groups of tasks across targets.</div><div id="pools"></div></div>
+    <div class="card"><h2>JSON preview</h2><pre id="preview"></pre></div>`;
+
+  $('#control').innerHTML = CONTROL_FIELDS.map(([k, type, help]) => `
+    <label class="field" style="display:flex;flex-direction:column;gap:3px"><span class="muted" style="font-size:12px">${esc(k)} - ${esc(help)}</span>
+    <input data-c="${k}" type="${type}" ${type === 'number' ? 'step="any"' : ''} value="${esc(cfg.control[k] ?? '')}"></label>`).join('');
+
+  const targetRow = t => `<tr>
+    <td><input data-f="target" value="${esc(t.target || '')}" style="width:140px" ${original.has(t.target) ? 'readonly title="rename not supported"' : ''}></td>
+    <td><input data-f="connection_string" value="${esc(t.connection_string || '')}" style="width:100%;min-width:260px" class="mono"></td>
+    <td><input data-f="max_concurrency" type="number" value="${esc(t.max_concurrency ?? 8)}" style="width:70px"></td>
+    <td><input data-f="default_timeout" value="${esc(t.default_timeout || '')}" style="width:100px" placeholder="interval"></td>
+    <td style="text-align:center"><input data-f="asynchronous_finish" type="checkbox" ${t.asynchronous_finish ? 'checked' : ''}></td>
+    <td style="text-align:center"><input data-f="concurrency_track_yielded" type="checkbox" ${t.concurrency_track_yielded ? 'checked' : ''}></td>
+    <td>${t.target === 'SELF' ? '<span class="muted" title="created by async.main(); kept automatically">built-in</span>' : '<button class="small danger" data-del>Remove</button>'}</td></tr>`;
+  const poolRow = p => `<tr><td><input data-f="concurrency_pool" value="${esc(p.concurrency_pool || '')}"></td>
+    <td><input data-f="max_workers" type="number" value="${esc(p.max_workers ?? 4)}" style="width:80px"></td>
+    <td><button class="small danger" data-del>Remove</button></td></tr>`;
+
+  $('#targets').innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>Target</th><th>Connection string</th><th>Max</th><th>Timeout</th><th>Async finish</th><th>Track yielded</th><th></th></tr></thead><tbody>${cfg.targets.map(targetRow).join('')}</tbody></table></div>`;
+  $('#pools').innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>Pool</th><th>Max workers</th><th></th></tr></thead><tbody>${cfg.concurrency_pools.map(poolRow).join('')}</tbody></table></div>`;
+
+  const collect = () => {
+    const control = {};
+    $$('[data-c]').forEach(i => {
+      if (i.value === '') return;
+      control[i.dataset.c] = i.type === 'number' ? Number(i.value) : i.value;
+    });
+    const rows = (sel) => $$(sel + ' tbody tr').map(tr => {
+      const o = {};
+      $$('[data-f]', tr).forEach(i => {
+        if (i.type === 'checkbox') o[i.dataset.f] = i.checked;
+        else if (i.value !== '') o[i.dataset.f] = i.type === 'number' ? Number(i.value) : i.value;
+      });
+      return o;
+    });
+    return { control, targets: rows('#targets'), concurrency_pools: rows('#pools') };
+  };
+  const refreshPreview = () => { $('#preview').textContent = json(collect()); };
+  const bindDel = () => $$('[data-del]').forEach(b => b.onclick = () => { b.closest('tr').remove(); refreshPreview(); });
+  app().oninput = refreshPreview;
+  $('#addt').onclick = () => { $('#targets tbody').insertAdjacentHTML('beforeend', targetRow({})); bindDel(); refreshPreview(); };
+  $('#addp').onclick = () => { $('#pools tbody').insertAdjacentHTML('beforeend', poolRow({})); bindDel(); refreshPreview(); };
+  bindDel();
+  refreshPreview();
+
+  $('#save').onclick = () => {
+    const next = collect();
+    if (next.targets.some(t => !t.target || !t.connection_string)) { toast('Every target needs a name and a connection string', true); return; }
+    const removed = [...original].filter(t => !next.targets.some(n => n.target === t));
+    confirmDialog('Apply configuration',
+      removed.length ? `The following targets will be <b>deleted along with their task history</b>: ${removed.map(esc).join(', ')}. Continue?` : 'Apply this configuration?',
+      'Apply', async () => { await api.rpc('configure_async', { _configuration: next }); toast('Configuration applied'); location.hash = '#/targets'; },
+      removed.length > 0);
+  };
+}
+
+/* ---------- server log */
+
+async function pageLog() {
+  app().innerHTML = head('Server log', `<label class="refresh"><input type="checkbox" id="follow" checked> follow</label>
+    <label class="refresh"><input type="checkbox" id="hidetiming" checked> hide timing lines</label>
+    <input id="grep" placeholder="filter (substring)" style="width:200px"><button id="clear">Clear</button>`) + '<div class="log" id="log"></div>';
+  let lastId = null;
+  const logEl = $('#log');
+  const append = rows => {
+    const hide = $('#hidetiming').checked;
+    const html = rows.filter(r => !(hide && /^tasks\/sec:/.test(r.message)))
+      .map(r => `<div class="${esc(r.level)}"><span class="t">${esc(fmtTime(r.happened))}</span><span class="t">${esc(r.level)}</span>${esc(r.message)}</div>`).join('');
+    const atBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;
+    logEl.insertAdjacentHTML('beforeend', html);
+    while (logEl.children.length > 3000) logEl.firstChild.remove();
+    if (atBottom || $('#follow').checked) logEl.scrollTop = logEl.scrollHeight;
+  };
+  const poll = async () => {
+    try {
+      const rows = await api.rpcGet('tail_log', { _after_id: lastId, _grep: $('#grep').value || undefined, _limit: 1000 });
+      if (rows.length) { lastId = rows[rows.length - 1].id; append(rows); }
+    } catch (e) { toast(e.message, true); }
+  };
+  const reset = async () => {
+    logEl.innerHTML = '';
+    const grep = $('#grep').value;
+    /* seed with the last 300 matching lines */
+    const params = { order: 'id.desc', limit: 300 };
+    if (grep) params.message = `ilike.*${grep}*`;
+    try {
+      const rows = (await api.get('server_log', params)).reverse();
+      lastId = rows.length ? rows[rows.length - 1].id : null;
+      if (lastId === null) {
+        const last = await api.get('server_log', { order: 'id.desc', limit: 1, select: 'id' });
+        lastId = last.length ? last[0].id : 0;
+      }
+      append(rows);
+    } catch (e) { logEl.innerHTML = `<div class="ERROR">${esc(e.message)}</div>`; }
+  };
+  let t;
+  $('#grep').oninput = () => { clearTimeout(t); t = setTimeout(reset, 400); };
+  $('#hidetiming').onchange = reset;
+  $('#clear').onclick = () => { logEl.innerHTML = ''; };
+  await reset();
+  const id = setInterval(() => { if ($('#follow') && $('#follow').checked && !document.hidden) poll(); }, 2000);
+  state.timers.push(id);
+}
+
+/* ---------- settings */
+
+async function pageSettings() {
+  app().innerHTML = head('Connection') + `
+    <div class="card" style="max-width:760px">
+      <label class="field" style="display:flex;flex-direction:column;gap:4px;margin-bottom:12px"><span class="muted">PostgREST URL</span><input id="s-api" value="${esc(settings.api)}"></label>
+      <label class="field" style="display:flex;flex-direction:column;gap:4px;margin-bottom:12px"><span class="muted">Access token (JWT). Generate one with <code>scripts/make_token.py</code>; leave empty if your proxy injects it.</span>
+        <textarea id="s-token" rows="4">${esc(settings.token)}</textarea></label>
+      <div class="actions"><button class="primary" id="s-save">Save &amp; test</button><button id="s-clear">Sign out</button><button id="s-reset" title="use ${esc(DEFAULT_API)}">Reset URL to default</button></div>
+      <div id="s-result" style="margin-top:14px"></div>
+    </div>`;
+  const show = () => {
+    const w = state.who;
+    $('#s-result').innerHTML = w
+      ? `<dl class="kv"><dt>Role</dt><dd>${esc(w.role)}</dd><dt>Database</dt><dd>${esc(w.database)}</dd>
+         <dt>Permissions</dt><dd>${[w.can_view && 'view', w.can_operate && 'operate', w.can_admin && 'admin'].filter(Boolean).join(', ') || '<span class="err-text">none - supply a token</span>'}</dd></dl>`
+      : `<span class="err-text">${state.whoError && state.whoError.status === 401
+        ? 'The token was rejected: ' + esc(state.whoError.message)
+        : `Cannot reach the API at <code>${esc(settings.api)}</code>` + (state.whoError ? ': ' + esc(state.whoError.message) : '.')}</span>`;
+  };
+  show();
+  $('#s-save').onclick = async () => {
+    settings.api = $('#s-api').value.trim();
+    settings.token = $('#s-token').value.trim();
+    await loadWho();
+    show();
+    if (can.view()) toast('Connected');
+  };
+  $('#s-reset').onclick = async () => {
+    localStorage.removeItem('pgflow.api');
+    $('#s-api').value = settings.api;
+    await loadWho();
+    show();
+  };
+  $('#s-clear').onclick = async () => { settings.token = ''; $('#s-token').value = ''; await loadWho(); show(); };
+}
+
+/* ---------------------------------------------------------------- router */
+
+const routes = [
+  [/^#\/dashboard$/, () => pageDashboard(), 'dashboard'],
+  [/^#\/runs(?:\?(.*))?$/, m => pageRuns(m[1] || ''), 'runs'],
+  [/^#\/runs\/(\d+)$/, m => pageRun(Number(m[1])), 'runs'],
+  [/^#\/flows$/, () => pageFlows(), 'flows'],
+  [/^#\/flows-new$/, () => pageFlowEdit(null), 'flows'],
+  [/^#\/flows\/([^/]+)\/edit$/, m => pageFlowEdit(decodeURIComponent(m[1])), 'flows'],
+  [/^#\/flows\/([^/]+)$/, m => pageFlow(decodeURIComponent(m[1])), 'flows'],
+  [/^#\/tasks(?:\?(.*))?$/, m => pageTasks(m[1] || ''), 'tasks'],
+  [/^#\/tasks\/(\d+)$/, m => pageTask(Number(m[1])), 'tasks'],
+  [/^#\/targets$/, () => pageTargets(), 'targets'],
+  [/^#\/config$/, () => pageConfig(), 'targets'],
+  [/^#\/log$/, () => pageLog(), 'log'],
+  [/^#\/settings$/, () => pageSettings(), 'settings'],
+];
+
+async function route() {
+  clearTimers();
+  app().oninput = null;
+  app().classList.remove('fit');
+  const dlg = $('#modal');
+  if (dlg.open) dlg.close();
+  let hash = location.hash || '#/dashboard';
+  if (!can.view() && hash !== '#/settings') hash = '#/settings';
+  for (const [re, fn, nav] of routes) {
+    const m = hash.match(re);
+    if (m) {
+      $$('nav.side a').forEach(a => a.classList.toggle('active', a.dataset.nav === nav));
+      app().innerHTML = '<div class="muted">Loading...</div>';
+      try { await fn(m); } catch (e) { app().innerHTML = errorBox(e); }
+      return;
+    }
+  }
+  location.hash = '#/dashboard';
+}
+
+window.addEventListener('hashchange', route);
+(async () => {
+  const p = new URLSearchParams(location.search);
+  if (p.get('api')) settings.api = p.get('api');
+  await loadWho();
+  route();
+})();

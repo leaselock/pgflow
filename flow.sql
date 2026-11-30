@@ -315,7 +315,7 @@ BEGIN
   THEN
     PERFORM * FROM dblink(
       async.server(), 
-      format('SELECT 0 FROM flow.set_priority(%s)', $1, $2)) AS R(V INT);
+      format('SELECT 0 FROM flow.set_priority(%s, %s)', $1, $2)) AS R(V INT);
 
     RETURN;
   END IF; 
@@ -367,7 +367,7 @@ BEGIN
   THEN
     PERFORM * FROM dblink(
       async.server(), 
-      format('SELECT 0 FROM flow.set_step_priority(%s)', $1, $2, $3)) 
+      format('SELECT 0 FROM flow.set_step_priority(%s, %s, %s)', $1, $2, $3)) 
         AS R(V INT);
     RETURN;
   END IF; 
@@ -401,14 +401,55 @@ END;
 $$ LANGUAGE PLPGSQL;
 
 
+/* nodes reachable from _node (including itself) in a flow run's dependency
+ * graph.  Set based: unlike flow.walk_flow() it does not enumerate paths, so
+ * it stays cheap on densely connected flows.
+ */
+CREATE OR REPLACE FUNCTION flow.descendants(
+  _flow_id BIGINT,
+  _node TEXT) RETURNS TABLE (node TEXT) AS
+$$
+BEGIN
+  /* plpgsql (late bound) so the client library installs without the
+   * server tables
+   */
+  RETURN QUERY
+    WITH RECURSIVE d(n) AS
+    (
+      SELECT _node
+      UNION
+      SELECT dep.child
+      FROM flow.dependency dep
+      JOIN d ON dep.parent = d.n
+      WHERE dep.flow_id = _flow_id
+    )
+    SELECT d.n FROM d;
+END;
+$$ LANGUAGE PLPGSQL STABLE;
+
+/* Re-run a finished flow.
+ *   _node NULL: the whole flow; all tasks are discarded and the root nodes
+ *               are queued again (previously the tasks were deleted but
+ *               nothing was re-queued, so the flow never ran).
+ *   _node set:  that node is re-run and everything downstream of it is reset.
+ *               Its static steps are pushed again (they are deleted along
+ *               with its dynamic steps).
+ */
 CREATE OR REPLACE FUNCTION flow.restart_flow(
   _flow_id BIGINT,
   _node TEXT DEFAULT NULL) RETURNS VOID AS
 $$
 DECLARE 
   _flow TEXT;
+  _static_steps JSONB[];
 BEGIN
-  UPDATE flow.flow SET processed = NULL
+  /* clear cached results so status is computed live while re-running */
+  UPDATE flow.flow SET 
+    processed = NULL,
+    count_nodes = NULL,
+    count_finished_nodes = NULL,
+    count_failed_nodes = NULL,
+    first_error = NULL
   WHERE processed IS NOT NULL AND flow_id = _flow_id
   RETURNING flow INTO _flow;
 
@@ -419,36 +460,40 @@ BEGIN
       format('Flow %s does not exist or is not finished', _flow_id));
   END IF;
 
-  /* delete all tasks in flow that meet criteria */
+  IF _node IS NULL
+  THEN
+    DELETE FROM flow.v_flow_task WHERE flow_id = _flow_id;
+    PERFORM flow.push_root_tasks(_flow_id, 'restart flow');
+    RETURN;
+  END IF;
+
+  /* discard downstream tasks and this node's steps; keep the node task */
   DELETE FROM flow.v_flow_task t
   WHERE 
     flow_id = _flow_id
-    AND
+    AND 
     (
-      _node IS NULL
-      OR
-      (
-        t.node IN (
-          SELECT child 
-          FROM flow.walk_flow(_flow) 
-          WHERE 
-            tree @> array[_node]
-            AND 
-            (
-              /* XXX: static steps should not be deleted */
-              step_arguments != '{}'
-              OR child != _node
-            )
-        )
-      )
+      t.node IN (
+        SELECT d.node FROM flow.descendants(_flow_id, _node) d
+        WHERE d.node != _node)
+      OR (t.node = _node AND NOT t.is_node)
     );
 
   PERFORM async.restart_task(task_id)
   FROM flow.v_flow_task
   WHERE 
     flow_id = _flow_id
-    AND node = _node;
+    AND node = _node
+    AND is_node;
 
+  SELECT array_agg(arguments) INTO _static_steps
+  FROM flow.step 
+  WHERE node = _node;
+
+  IF _static_steps IS NOT NULL
+  THEN
+    CALL flow.push_steps(_flow_id, _node, _static_steps);
+  END IF;
 END;
 $$ LANGUAGE PLPGSQL;
 
@@ -457,6 +502,61 @@ $code$;
 
 
 
+
+/* callback used for 'empty' nodes that have static steps: the node does no
+ * work itself but stays open until its steps complete
+ */
+CREATE OR REPLACE PROCEDURE flow.no_op(
+  _args flow.callback_arguments_t) AS
+$$
+BEGIN
+  NULL;
+END;
+$$ LANGUAGE PLPGSQL;
+
+/* queue the root nodes (no dependencies) of a flow run */
+CREATE OR REPLACE FUNCTION flow.push_root_tasks(
+  _flow_id BIGINT,
+  _source TEXT DEFAULT 'create flow') RETURNS VOID AS
+$$
+DECLARE
+  f RECORD;  /* not flow.flow: that table does not exist on client installs */
+BEGIN
+  SELECT * INTO f FROM flow.flow WHERE flow_id = _flow_id;
+
+  PERFORM flow.push_tasks(
+    _flow_id,
+    array_agg((node, '{}')::flow.task_wrapper_t),
+    run_type,
+    _source)
+  FROM
+  (
+    SELECT 
+      fn.node,
+      CASE 
+        /* an empty node with static steps must still run (as a no-op) so
+         * that it waits for, and reports, its steps
+         */
+        WHEN n.empty AND NOT EXISTS (
+          SELECT 1 FROM flow.step s WHERE s.node = n.node) THEN 'EMPTY'
+        WHEN f.only_these_nodes IS NULL THEN 'EXECUTE'
+        WHEN fn.node = ANY(f.only_these_nodes) THEN 'EXECUTE'
+        ELSE 'EMPTY'
+      END::async.task_run_type_t AS run_type
+    FROM flow.flow_node fn
+    JOIN flow.node n USING(node)
+    WHERE 
+      fn.flow = f.flow
+      AND NOT EXISTS (
+        SELECT 1 FROM flow.dependency d2
+        WHERE 
+          d2.flow_id = _flow_id
+          AND d2.child = fn.node
+      )
+  ) q
+  GROUP BY run_type;
+END;
+$$ LANGUAGE PLPGSQL;
 
 CREATE OR REPLACE FUNCTION flow.create_flow(
   _flow TEXT,
@@ -523,38 +623,7 @@ BEGIN
   WHERE dc.flow = _flow;
 
   /* Push task from nodes that have no parent */
-  PERFORM flow.push_tasks(
-    create_flow.flow_id,
-    array_agg((node, '{}')::flow.task_wrapper_t),
-    CASE 
-      WHEN empty THEN 'EMPTY' 
-      WHEN _only_these_nodes IS NULL THEN 'EXECUTE'
-      WHEN node = ANY(_only_these_nodes) THEN 'EXECUTE'
-      ELSE 'EMPTY'
-    END::async.task_run_type_t,
-    'create flow')
-  FROM
-  (
-    SELECT 
-      fn.node,
-      n.empty
-    FROM flow.flow_node fn
-    JOIN flow.node n USING(node)
-    WHERE 
-      fn.flow = _flow
-      AND NOT EXISTS (
-        SELECT 1 FROM flow.dependency d2
-        WHERE 
-          d2.flow_id = create_flow.flow_id
-          AND d2.child = fn.node
-      )
-  ) q
-  GROUP BY CASE 
-      WHEN empty THEN 'EMPTY' 
-      WHEN _only_these_nodes IS NULL THEN 'EXECUTE'
-      WHEN node = ANY(_only_these_nodes) THEN 'EXECUTE'
-      ELSE 'EMPTY'
-    END::async.task_run_type_t;
+  PERFORM flow.push_root_tasks(create_flow.flow_id);
 
   /* do we actually have to do anything? */
   IF NOT EXISTS (

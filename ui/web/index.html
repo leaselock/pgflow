@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pgflow console</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <nav class="side">
+    <div class="brand">pgflow console<small id="dbname">&nbsp;</small></div>
+    <a href="#/dashboard" data-nav="dashboard">Dashboard</a>
+    <a href="#/runs" data-nav="runs">Flow runs</a>
+    <a href="#/flows" data-nav="flows">Flows</a>
+    <a href="#/tasks" data-nav="tasks">Tasks</a>
+    <a href="#/targets" data-nav="targets">Targets &amp; pools</a>
+    <a href="#/log" data-nav="log">Server log</a>
+    <div class="spacer"></div>
+    <a href="#/settings" data-nav="settings">Connection</a>
+    <div class="who" id="who">not connected</div>
+  </nav>
+  <main id="app"></main>
+  <div id="toasts"></div>
+  <dialog id="modal"></dialog>
+  <script src="vendor/viz-global.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -193,7 +193,7 @@ CREATE INDEX ON flow.flow(flow_id) WHERE processed IS NULL;
 
 CREATE TABLE flow.dependency
 (
-  flow_id INT REFERENCES flow.flow ON DELETE CASCADE,
+  flow_id BIGINT REFERENCES flow.flow ON DELETE CASCADE,
   parent TEXT REFERENCES flow.node ON DELETE CASCADE,
   child TEXT REFERENCES flow.node ON DELETE CASCADE,
 
@@ -419,8 +419,11 @@ BEGIN
         n.target,
         COALESCE(f.force_priority, n.priority),
         flow.configure_callback(
-          CASE WHEN flow.is_node(t.step_arguments)
-            THEN COALESCE(n.node_routine, n.routine, n.node)
+          CASE 
+            /* empty nodes that execute (they have static steps) do no work */
+            WHEN flow.is_node(t.step_arguments) AND n.empty THEN 'flow.no_op'
+            WHEN flow.is_node(t.step_arguments)
+              THEN COALESCE(n.node_routine, n.routine, n.node)
             ELSE COALESCE(n.step_routine, n.routine, n.node)
           END,
           _flow_id,
@@ -472,13 +475,25 @@ BEGIN
       ELSE _run_type
     END;
 
+  /* static steps, only for nodes that are actually executing: a node pushed
+   * EMPTY (not in only_these_nodes) or DOA (failed upstream) is already
+   * resolved and its steps must not run
+   */
   FOR r IN
     SELECT
       node,
       array_agg(arguments) args
     FROM unnest(_tasks) t
     JOIN flow.step USING(node)
-    WHERE flow.is_node(step_arguments)
+    WHERE 
+      flow.is_node(step_arguments)
+      AND EXISTS (
+        SELECT 1 FROM flow.v_flow_task vt
+        WHERE 
+          vt.flow_id = _flow_id
+          AND vt.node = t.node
+          AND vt.is_node
+          AND vt.processed IS NULL)
     GROUP BY 1
   LOOP
     CALL flow.push_steps(
@@ -513,7 +528,11 @@ $$
     count(*) FILTER (WHERE t.processed IS NULL) = 0,
     CASE 
       WHEN bool_or(t.failed AND NOT d2.continue_on_failure) THEN 'DOA'
-      WHEN n.empty THEN 'EMPTY'
+      /* an empty node with static steps must run (as a no-op) to wait for
+       * them; otherwise it resolves before its steps and swallows failures
+       */
+      WHEN n.empty AND NOT EXISTS (
+        SELECT 1 FROM flow.step s WHERE s.node = n.node) THEN 'EMPTY'
       WHEN f.only_these_nodes IS NULL THEN 'EXECUTE'
       WHEN d.child = ANY(f.only_these_nodes) THEN 'EXECUTE'
       ELSE 'EMPTY'
@@ -533,7 +552,7 @@ $$
     d.parent = _parent
     AND d2.child = d.child
     AND d.flow_id = _flow_id
-  GROUP BY 1, n.empty, f.only_these_nodes;
+  GROUP BY 1, n.node, n.empty, f.only_these_nodes;
 $$ LANGUAGE SQL;
 
 
@@ -1043,34 +1062,43 @@ $$
   SELECT * FROM nodes;
 $$ LANGUAGE SQL;
 
+/* A node 'terminates on failure' unless a failure there could still lead to
+ * work running through a continue_on_failure dependency: i.e. unless it is
+ * the child of such a dependency, or an ancestor (or the parent itself) of
+ * one.  Equivalent to the earlier walk_flow() based version, but computed
+ * with set based reachability instead of enumerating every root-to-node path,
+ * which grew exponentially (and was then joined quadratically) on densely
+ * connected flows.
+ */
 CREATE OR REPLACE FUNCTION flow.set_terminate_on_failure(
   _flow TEXT) RETURNS VOID AS
 $$
 BEGIN
-  UPDATE flow.flow_node fn SET terminate_on_failure = q.terminate_on_failure
-  FROM
+  WITH RECURSIVE cof AS
   (
-    WITH w AS
-    (
-      SELECT * 
-      FROM flow.walk_flow(_flow)
-    )
-    SELECT 
-      fn.node,
-      NOT COALESCE(bool_or(w.continue_on_failure OR EXISTS (
-        SELECT 1
-        FROM w
-        WHERE 
-          w.continue_on_failure
-          AND fn.node = ANY(tree)
-      )), false) AS terminate_on_failure
-    FROM flow.flow_node fn
-    JOIN w ON fn.node = w.child
-    WHERE fn.flow = _flow
-    GROUP BY fn.node
-  ) q WHERE 
-    fn.node = q.node
-    AND fn.flow = _flow;
+    SELECT parent, child
+    FROM flow.dependency_configuration
+    WHERE flow = _flow AND continue_on_failure
+  ),
+  ancestors(node) AS
+  (
+    SELECT parent FROM cof
+    UNION
+    SELECT dc.parent
+    FROM flow.dependency_configuration dc
+    JOIN ancestors a ON dc.child = a.node
+    WHERE dc.flow = _flow
+  ),
+  affected AS
+  (
+    SELECT child AS node FROM cof
+    UNION
+    SELECT node FROM ancestors
+  )
+  UPDATE flow.flow_node fn SET 
+    terminate_on_failure = NOT EXISTS (
+      SELECT 1 FROM affected a WHERE a.node = fn.node)
+  WHERE fn.flow = _flow;
 END;
 $$ LANGUAGE PLPGSQL;
 
