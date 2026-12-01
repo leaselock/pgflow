@@ -140,7 +140,9 @@ services:
     environment:
       PGRST_DB_URI: postgres://pgflow_authenticator:${PGFLOW_AUTH_PASSWORD:-pgflow}@db:5432/${PGFLOW_DB:-flowdb}
       PGRST_DB_SCHEMAS: pgflow_api
-      PGRST_DB_ANON_ROLE: pgflow_anon
+      # what requests without a token may do: anon (nothing; sign in with a
+      # token), viewer or operator.  Admin always needs a token.
+      PGRST_DB_ANON_ROLE: pgflow_${PGFLOW_ANON_ACCESS:-anon}
       PGRST_JWT_SECRET: ${PGRST_JWT_SECRET:-pgflow-dev-secret-change-me-0123456789abcdef}
       PGRST_DB_MAX_ROWS: "5000"
       PGRST_SERVER_PORT: "3000"

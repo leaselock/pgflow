@@ -13,6 +13,10 @@
  * --------------
  *   pgflow_authenticator  LOGIN role PostgREST connects as (set a password!)
  *   pgflow_anon           role used for requests without a JWT (no access)
+ *                         by default.  A deployment may make PostgREST's
+ *                         anonymous role pgflow_viewer or pgflow_operator
+ *                         instead (PGFLOW_ANON_ACCESS in the docker stack);
+ *                         admin always needs a token (see has_level())
  *   pgflow_viewer         read only access to all monitoring views
  *   pgflow_operator       viewer + run / cancel / restart / reprioritize,
  *                         pause / resume the orchestrator
@@ -100,9 +104,31 @@ $$
     session_user);
 $$ LANGUAGE SQL STABLE;
 
+/* A web request made without a token.  PostgREST runs those as its
+ * anonymous role (db-anon-role) and fills in a role claim for them too, so
+ * the claims can't tell; the request headers can: a request with a token has
+ * an Authorization header (PostgREST rejects an invalid token with 401
+ * before any SQL runs).  Whatever role the deployment chose as anonymous,
+ * this identifies the request.  Direct database sessions (psql) are not web
+ * requests and are never anonymous.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.is_anonymous() RETURNS BOOL AS
+$$
+  SELECT COALESCE(current_setting('request.method', true), '') != ''
+    AND NOT COALESCE(
+      NULLIF(current_setting('request.headers', true), '')::JSONB ? 'authorization',
+      false);
+$$ LANGUAGE SQL STABLE;
+
+/* Every permission check goes through here (require(), is_admin(), whoami).
+ * Anonymous requests can be given viewer or operator rights by choosing
+ * that role as PostgREST's anonymous role, but never admin: admin needs a
+ * token, even if the anonymous role is (mis)configured as pgflow_admin.
+ */
 CREATE OR REPLACE FUNCTION pgflow_api.has_level(_level TEXT) RETURNS BOOL AS
 $$
   SELECT pg_has_role(pgflow_api.request_role(), 'pgflow_' || _level, 'MEMBER')
+    AND NOT (_level = 'admin' AND pgflow_api.is_anonymous());
 $$ LANGUAGE SQL STABLE;
 
 CREATE OR REPLACE FUNCTION pgflow_api.is_admin() RETURNS BOOL AS
@@ -428,7 +454,8 @@ CREATE OR REPLACE VIEW pgflow_api.whoami AS
     pgflow_api.has_level('operator') AS can_operate,
     pgflow_api.has_level('admin') AS can_admin,
     current_database() AS database,
-    (SELECT version FROM async.control) AS async_version;
+    (SELECT version FROM async.control) AS async_version,
+    pgflow_api.is_anonymous() AS anonymous;
 
 /* async.v_server_info inspects pg_stat_activity, whose query text is only
  * visible to privileged roles, so evaluate it with owner rights.
@@ -1551,6 +1578,7 @@ GRANT SELECT ON pgflow_api.whoami TO pgflow_anon;
 /* helpers used inside views run as the caller */
 GRANT EXECUTE ON FUNCTION
   pgflow_api.request_role(),
+  pgflow_api.is_anonymous(),
   pgflow_api.has_level(TEXT),
   pgflow_api.is_admin(),
   pgflow_api.require(TEXT),

@@ -228,7 +228,9 @@ async function loadWho() {
   }
   const w = state.who;
   $('#who').innerHTML = w
-    ? `${esc(w.role.replace('pgflow_', ''))}${w.can_view ? '' : ' (no access)'}`
+    ? (w.anonymous
+      ? (w.can_view ? `anonymous (${w.can_operate ? 'operate' : 'view'})` : 'not signed in')
+      : `${esc(w.role.replace('pgflow_', ''))}${w.can_view ? '' : ' (no access)'}`)
     : 'not connected';
   $('#dbname').textContent = w ? `db: ${w.database}` : ' ';
 }
@@ -1971,8 +1973,9 @@ async function pageSettings() {
   const show = () => {
     const w = state.who;
     $('#s-result').innerHTML = w
-      ? `<dl class="kv"><dt>Role</dt><dd>${esc(w.role)}</dd><dt>Database</dt><dd>${esc(w.database)}</dd>
-         <dt>Permissions</dt><dd>${[w.can_view && 'view', w.can_operate && 'operate', w.can_admin && 'admin'].filter(Boolean).join(', ') || '<span class="err-text">none - supply a token</span>'}</dd></dl>`
+      ? `<dl class="kv"><dt>Role</dt><dd>${esc(w.role)}${w.anonymous ? ' (no token)' : ''}</dd><dt>Database</dt><dd>${esc(w.database)}</dd>
+         <dt>Permissions</dt><dd>${[w.can_view && 'view', w.can_operate && 'operate', w.can_admin && 'admin'].filter(Boolean).join(', ') || '<span class="err-text">none - supply a token</span>'}</dd></dl>
+         ${w.anonymous && w.can_view ? `<div class="muted" style="margin-top:8px">This console allows ${w.can_operate ? 'viewing and operating' : 'viewing'} without a token. Paste a token above for ${w.can_operate ? 'admin' : 'more'} access.</div>` : ''}`
       : `<span class="err-text">${state.whoError && state.whoError.status === 401
         ? 'The token was rejected: ' + esc(state.whoError.message)
         : `Cannot reach the API at <code>${esc(settings.api)}</code>` + (state.whoError ? ': ' + esc(state.whoError.message) : '.')}</span>`;

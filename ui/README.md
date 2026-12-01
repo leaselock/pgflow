@@ -345,6 +345,45 @@ signed with the same secret (or configure PostgREST with your IdP's JWKS and a
 role claim), and forward it as `Authorization: Bearer …`. Leave the token field
 empty in that case.
 
+#### Access without a token
+
+By default every user needs a token. A deployment can instead let requests
+without a token view, or view and operate. The setting is PostgREST's
+anonymous role; admin always needs a token.
+
+| `PGFLOW_ANON_ACCESS` | PostgREST anonymous role | Without a token |
+|---|---|---|
+| `anon` (default) | `pgflow_anon` | nothing: the console asks for a token |
+| `viewer` | `pgflow_viewer` | read everything (passwords masked) |
+| `operator` | `pgflow_operator` | viewer + run / cancel / restart / reprioritize, pause / resume |
+
+To let anyone who reaches the console operate it without a token (Docker):
+
+```sh
+cd ui/deploy
+echo 'PGFLOW_ANON_ACCESS=operator' >> .env     # or viewer, or anon to turn it off
+docker compose up -d postgrest                 # recreates PostgREST with the new role
+```
+
+Reload the console: the sidebar shows **anonymous (operate)** and the
+Connection page says what's allowed without a token. Pasting a token still
+works and gives that token's role, including admin.
+
+Outside Docker, set PostgREST's `db-anon-role` (or `PGRST_DB_ANON_ROLE`) to
+`pgflow_viewer` or `pgflow_operator` and restart PostgREST. Nothing changes in
+the database.
+
+* **Admin always needs a token.** Every permission check goes through
+  `pgflow_api.has_level()`, which refuses admin to a web request without an
+  `Authorization` header, whatever the anonymous role is. Even
+  `PGFLOW_ANON_ACCESS=admin` gives only view and operate without a token.
+* **Anonymous `operator` means anyone who can reach the console can change
+  running work.** Keep it to demos and trusted networks; the stack publishes
+  port 8080 on every interface, so for a demo on a laptop consider
+  `PGFLOW_WEB_PORT=127.0.0.1:8080`. Actions taken without a token aren't tied
+  to a person.
+* **For real users, prefer a proxy** that injects a token per user (above).
+
 ## Security notes
 
 * Web roles get no table privileges in `async` / `flow`. They read through
