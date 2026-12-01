@@ -580,12 +580,20 @@ function graphLegend(run = true) {
 function throughputChart(el, rows) {
   /* height follows the panel in the fit layout (minus the legend), else 180 */
   const fitH = fitActive() ? el.clientHeight - 30 : 0;
-  const W = Math.max(320, Math.round(el.clientWidth || 720)), H = Math.max(70, Math.min(320, fitH || 180)), padL = 34, padR = 8, padT = 10, padB = 22;
-  const max = Math.max(1, ...rows.map(r => r.finished + r.failed));
+  /* y axis: round the top up to a nice value (1, 2, 2.5, 5 x 10^k) and label
+     compactly (12K, 1.5M) so large counts fit; the left margin follows the
+     widest label */
+  const peak = Math.max(1, ...rows.map(r => Number(r.finished) + Number(r.failed)));
+  const mag = 10 ** Math.floor(Math.log10(peak));
+  const max = [1, 2, 4, 5, 10].map(f => f * mag).find(v => v >= peak);
+  const ticks = Number.isInteger(max / 2) ? [0, max / 2, max] : [0, max];
+  const fmt = v => v < 1000 ? String(v)
+    : new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(v);
+  const padL = 10 + 6.5 * Math.max(...ticks.map(t => fmt(t).length));
+  const W = Math.max(320, Math.round(el.clientWidth || 720)), H = Math.max(70, Math.min(320, fitH || 180)), padR = 8, padT = 10, padB = 22;
   const n = rows.length;
   const bw = (W - padL - padR) / n;
   const y = v => padT + (H - padT - padB) * (1 - v / max);
-  const ticks = [0, Math.ceil(max / 2), max];
   let bars = '';
   rows.forEach((r, i) => {
     const x = padL + i * bw + 1;
@@ -601,7 +609,7 @@ function throughputChart(el, rows) {
     bars += `<rect class="hit" data-i="${i}" x="${padL + i * bw}" y="${padT}" width="${bw}" height="${H - padT - padB}" fill="transparent"></rect>`;
   });
   const grid = ticks.map(t => `<line x1="${padL}" x2="${W - padR}" y1="${y(t)}" y2="${y(t)}" stroke="var(--border)" stroke-width="1"></line>
-    <text x="${padL - 6}" y="${y(t) + 4}" text-anchor="end" font-size="10" fill="var(--text-2)">${t}</text>`).join('');
+    <text x="${padL - 6}" y="${y(t) + 4}" text-anchor="end" font-size="10" fill="var(--text-2)">${fmt(t)}</text>`).join('');
   const lbl = i => new Date(rows[i].minute).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   const xl = [[0, 'start'], [Math.floor(n / 2), 'middle'], [n - 1, 'end']].map(([i, anchor]) =>
     `<text x="${anchor === 'start' ? padL : anchor === 'end' ? W - padR : padL + i * bw + bw / 2}" y="${H - 6}" text-anchor="${anchor}" font-size="10" fill="var(--text-2)">${lbl(i)}</text>`).join('');
@@ -612,7 +620,7 @@ function throughputChart(el, rows) {
   $$('rect.hit', el).forEach(r => {
     r.addEventListener('mousemove', ev => {
       const d = rows[Number(r.dataset.i)];
-      tip.innerHTML = `<b>${lbl(Number(r.dataset.i))}</b><br>Finished: ${d.finished}<br>Failed: ${d.failed}`;
+      tip.innerHTML = `<b>${lbl(Number(r.dataset.i))}</b><br>Finished: ${Number(d.finished).toLocaleString()}<br>Failed: ${Number(d.failed).toLocaleString()}`;
       tip.style.display = 'block';
       const b = chart.getBoundingClientRect();
       tip.style.left = Math.min(ev.clientX - b.left + 12, b.width - 120) + 'px';
@@ -1101,9 +1109,37 @@ async function pageRun(id) {
 async function pageFlows() {
   /* fit layout: the grid scrolls inside its panel, header row stays put */
   app().classList.add('fit');
-  app().innerHTML = head('Flows', `${refreshToggle()}${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
+  app().innerHTML = head('Flows', `${refreshToggle()}<span class="actions" id="demo-btns"></span>${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
     '<div class="card fill fit-body"><div class="scroll" id="list"></div></div>';
   bindRefreshToggle();
+
+  /* demo flows (sql/demo_flows.sql): admins install / drop them from here */
+  const demoButtons = async () => {
+    if (!can.admin()) return;
+    let d;
+    try { [d] = await api.get('demo'); } catch { return; }
+    const el = $('#demo-btns');
+    if (!d || !d.available) { el.innerHTML = ''; return; }
+    el.innerHTML = (d.flows ? '<button class="danger" id="demo-drop">Drop demo flows</button>' : '') +
+      `<button id="demo-install">${d.flows ? 'Reinstall' : 'Install'} demo flows</button>`;
+    $('#demo-install').onclick = () => confirmDialog(`${d.flows ? 'Reinstall' : 'Install'} demo flows`,
+      `Creates the <code>demo.*</code> example and stress-test flows and the <code>DEMO_WIDE</code>, <code>DEMO_NARROW</code> and <code>DEMO_ASYNC</code> targets (runs <code>CALL demo.install()</code>).${d.flows ? ' Existing demo flow configurations are replaced; run history is kept.' : ''}`,
+      d.flows ? 'Reinstall' : 'Install', async () => {
+        const n = await api.rpc('install_demo');
+        toast(`${n} demo flows installed`);
+        await demoButtons(); await load();
+      }, false);
+    if ($('#demo-drop')) $('#demo-drop').onclick = () => confirmDialog('Drop demo flows',
+      `Removes all ${d.flows} <code>demo.*</code> flows, their nodes and <b>their run history</b> (runs <code>CALL demo.uninstall()</code>). ` +
+      (d.running ? `<div class="notice" style="margin-top:8px">${d.running} demo run(s) are still running: cancel them first.</div>` : '') +
+      'The demo targets and the demo routines stay; they can be reinstalled at any time.',
+      'Drop', async () => {
+        const n = await api.rpc('drop_demo');
+        toast(`${n} demo flows dropped`);
+        await demoButtons(); await load();
+      });
+  };
+
   const load = async () => {
     try {
       const rows = await api.get('flow_configs', { order: 'flow' });
@@ -1123,7 +1159,7 @@ async function pageFlows() {
       $$('[data-run]', $('#list')).forEach(b => b.onclick = () => runFlowDialog(b.dataset.run));
     } catch (e) { $('#list').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
   };
-  await load();
+  await Promise.all([load(), demoButtons()]);
   every(10000, load);
 }
 
@@ -1154,14 +1190,58 @@ async function pageFlow(name) {
   if (can.operate()) btns.push('<button class="primary" id="run">Run</button>');
   if (can.admin()) btns.push(`<a class="btn" href="#/flows/${encodeURIComponent(name)}/edit">Edit</a>`);
 
+  /* fit layout: graph above a tabbed nodes / recent runs panel, code down the
+     right side; long content scrolls inside its own panel */
+  app().classList.add('fit');
   app().innerHTML = head(name, `<span class="actions">${btns.join('')}</span>`, '<a href="#/flows">Flows</a>') + `
-    <div class="card"><h2>Dependency graph<span class="grow"></span><button class="small" id="orient">Rotate</button></h2><div class="graph" id="graph"></div>${graphLegend(false)}</div>
-    <div class="card"><h2>Nodes</h2><div id="nodes"></div></div>
-    <div class="split">
-      <div class="card"><h2>Recent runs<span class="grow"></span><a href="#/runs?flow=${encodeURIComponent(name)}">all</a></h2><div id="runs"></div></div>
-      <div class="card"><h2>Configuration JSON</h2><pre>${esc(json(cfg))}</pre></div>
+    <div class="flow-grid fit-body">
+      <div class="card fill flow-graph"><h2>Dependency graph<span class="grow"></span><button class="small" id="orient">Rotate</button></h2><div class="graph" id="graph"></div>${graphLegend(false)}</div>
+      <div class="card fill flow-tabs"><h2><span class="tabs">
+          <button data-tab="nodes" class="on">Nodes<span class="n" id="n-nodes"></span></button>
+          <button data-tab="runs">Recent runs</button></span>
+        <span class="grow"></span><a href="#/runs?flow=${encodeURIComponent(name)}" id="all-runs" hidden>all runs</a></h2>
+        <div id="nodes" class="scroll nowrap"></div>
+        <div id="runs" class="scroll nowrap" hidden></div></div>
+      <div class="card fill flow-code" id="code-card"><h2>Code<span class="grow"></span><select id="code-sel" aria-label="Code to show"></select></h2>
+        <div id="code-meta" class="muted code-meta"></div><pre id="code-src" class="code-src"></pre></div>
     </div>`;
   if ($('#run')) $('#run').onclick = () => runFlowDialog(name);
+  const showTab = tab => {
+    $$('.flow-tabs .tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    $('#nodes').hidden = tab !== 'nodes';
+    $('#runs').hidden = tab !== 'runs';
+    $('#all-runs').hidden = tab !== 'runs';
+  };
+  $$('.flow-tabs .tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+
+  /* code: configuration JSON, the routine(s) that configure the flow, and
+     the node / step routines its tasks call */
+  let code = [];
+  try { code = await api.rpcGet('flow_code', { _flow: name }) || []; } catch (e) { toast(e.message, true); }
+  const entries = [{ label: 'Configuration JSON', meta: 'as stored; the shape accepted by flow.configure_flow()', src: json(cfg) },
+    ...code.map(c => ({
+      label: `${c.role}: ${c.routine}`,
+      meta: c.role === 'configuration' ? 'configures this flow (calls flow.configure_flow)'
+        : `${c.role} for ${c.nodes.length > 4 ? `${c.nodes.length} nodes` : c.nodes.join(', ')}`,
+      src: c.source || `-- ${c.routine} does not exist in this database`,
+      c,
+    }))];
+  $('#code-sel').innerHTML = entries.map((e, i) => `<option value="${i}">${esc(e.label)}</option>`).join('');
+  const showCode = i => {
+    $('#code-sel').value = String(i);
+    $('#code-meta').textContent = entries[i].meta;
+    $('#code-src').textContent = entries[i].src;
+    $('#code-src').scrollTop = 0;
+  };
+  $('#code-sel').onchange = () => showCode(Number($('#code-sel').value));
+  const cfgIdx = entries.findIndex(e => e.c && e.c.role === 'configuration');
+  showCode(cfgIdx > 0 ? cfgIdx : 0);
+  /* index of the routine a node / step of a node calls */
+  const codeFor = (node, kind) => entries.findIndex(e => e.c && e.c.nodes && e.c.nodes.includes(node) && e.c.role.includes(kind));
+  const codeLink = (label, node, kind) => {
+    const i = codeFor(node, kind);
+    return i > 0 ? `<a href="#" data-code="${i}" title="show code">${esc(label)}</a>` : esc(label);
+  };
 
   let rankdir = localStorage.getItem('pgflow.rankdir') === 'LR' ? 'LR' : 'TB';
   let selected = null;
@@ -1171,16 +1251,22 @@ async function pageFlow(name) {
   draw();
 
   const nodes = await api.get('flow_config_nodes', { flow: 'eq.' + name, order: 'node' });
+  $('#n-nodes').textContent = nodes.length;
   $('#nodes').innerHTML = table(nodes, [
     { key: 'node', label: 'Node', render: r => `<b>${esc(r.node)}</b>` },
     { key: 'target', label: 'Target' },
-    { label: 'Routine', cls: 'mono', render: r => esc(r.node_routine || r.routine || r.node) },
-    { label: 'Step routine', cls: 'mono', render: r => esc(r.step_routine || (r.static_steps ? (r.routine || r.node) : '')) },
+    { label: 'Routine', cls: 'mono', render: r => r.empty ? '' : codeLink(r.node_routine || r.routine || r.node, r.node, 'node') },
+    { label: 'Step routine', cls: 'mono', render: r => { const s = r.step_routine || (r.static_steps ? (r.routine || r.node) : ''); return s ? codeLink(s, r.node, 'step') : ''; } },
     { key: 'static_steps', label: 'Static steps', cls: 'num' },
     { label: 'Options', render: r => [r.empty && 'empty', r.synchronous && 'synchronous', !r.all_steps_must_complete && 'steps may fail', r.steps_to_flow && `steps→${r.steps_to_flow}`, r.priority !== null && `priority ${r.priority}`, r.track_yielded && r.track_yielded !== 'steps' && `track yielded: ${r.track_yielded}`].filter(Boolean).map(esc).join(', ') },
     { label: 'Timeouts', render: r => [r.node_timeout && `node ${r.node_timeout}`, r.step_timeout && `step ${r.step_timeout}`].filter(Boolean).map(esc).join(', ') },
   ], { rowKey: 'node' });
-  const highlight = () => $$('#nodes tbody tr').forEach(tr => { tr.style.outline = tr.dataset.key === selected ? '2px solid var(--accent)' : ''; });
+  $$('[data-code]', $('#nodes')).forEach(a => a.onclick = ev => {
+    ev.preventDefault();
+    showCode(Number(a.dataset.code));
+    $('#code-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+  const highlight =() => $$('#nodes tbody tr').forEach(tr => { tr.style.outline = tr.dataset.key === selected ? '2px solid var(--accent)' : ''; });
 
   const runs = await api.get('flow_runs', { flow: 'eq.' + name, order: 'flow_id.desc', limit: 10, select: 'flow_id,status,created,run_time' });
   $('#runs').innerHTML = table(runs, [
@@ -1246,7 +1332,7 @@ async function pageFlowEdit(name) {
     `<a href="#/flows">Flows</a>${isNew ? '' : ` / <a href="#/flows/${encodeURIComponent(name)}">${esc(name)}</a>`}`) + `
     <div class="split">
       <div class="card">
-        ${isNew ? '<label class="field" style="display:flex;flex-direction:column;gap:4px;margin-bottom:10px"><span class="muted">Flow name</span><input id="fname" placeholder="my_flow" pattern="[a-z][a-z_0-9]*"></label>' : ''}
+        ${isNew ? '<label class="field" style="display:flex;flex-direction:column;gap:4px;margin-bottom:10px"><span class="muted">Flow name</span><input id="fname" placeholder="my_flow" pattern="[a-z][a-z_0-9]*(\.[a-z][a-z_0-9]*)?"></label>' : ''}
         <h2>Configuration (JSON)</h2>
         <textarea id="cfg" rows="28" spellcheck="false"></textarea>
         <div id="problems" class="err-text" style="margin-top:8px"></div>
@@ -1477,13 +1563,17 @@ async function pageTask(id) {
 /* ---------- targets, pools, workers, configuration */
 
 async function pageTargets() {
+  /* fit layout: targets on top, pools | workers fill the rest; each panel
+     scrolls inside itself.  Orchestrator settings live on #/server-settings */
+  app().classList.add('fit');
   app().innerHTML = head('Targets & pools', `${refreshToggle()}${can.admin() ? '<button class="primary" id="editcfg">Edit configuration</button>' : ''}`) + `
-    <div class="card"><h2>Targets</h2><div id="targets"></div></div>
-    <div class="split">
-      <div class="card"><h2>Concurrency pools</h2><div id="pools"></div></div>
-      <div class="card"><h2>Orchestrator settings</h2><div id="control"></div></div>
-    </div>
-    <div class="card"><h2>Workers<span class="grow"></span><label class="refresh"><input type="checkbox" id="allw"> show idle slots</label></h2><div id="workers"></div></div>`;
+    <div class="tp-grid fit-body">
+      <div class="card fill tp-wide"><h2>Targets</h2><div id="targets" class="scroll nowrap"></div></div>
+      <div class="card fill"><h2>Concurrency pools</h2><div id="pools" class="scroll nowrap"></div></div>
+      <div class="card fill"><h2>Workers<span class="grow"></span><label class="refresh"><input type="checkbox" id="allw"> show idle slots</label></h2><div id="workers" class="scroll nowrap"></div></div>
+    </div>`;
+  /* keep each panel's scroll position across the 5s refresh */
+  const keepScroll = (id, html) => { const el = $(id); const t = el.scrollTop; el.innerHTML = html; el.scrollTop = t; };
   bindRefreshToggle();
   if ($('#editcfg')) $('#editcfg').onclick = () => { location.hash = '#/config'; };
 
@@ -1491,11 +1581,11 @@ async function pageTargets() {
     try {
       const wp = { order: 'slot' };
       if (!$('#allw').checked) wp.task_id = 'not.is.null';
-      const [targets, pools, control, workers] = await Promise.all([
+      const [targets, pools, workers] = await Promise.all([
         api.get('targets', { order: 'target' }), api.get('concurrency_pools', { order: 'concurrency_pool' }),
-        api.get('control'), api.get('workers', wp),
+        api.get('workers', wp),
       ]);
-      $('#targets').innerHTML = table(targets, [
+      keepScroll('#targets', table(targets, [
         { label: 'Target', render: r => `<b>${esc(r.target)}</b>${r.is_self_target ? ' <span class="muted">(internal)</span>' : r.is_builtin ? ' <span class="muted">(built-in)</span>' : ''}` },
         { label: 'Connection', cls: 'mono trunc', render: r => `<span title="${esc(r.connection_string)}">${esc(r.connection_string)}</span>` },
         { key: 'max_concurrency', label: 'Max', cls: 'num' },
@@ -1509,26 +1599,18 @@ async function pageTargets() {
         { key: 'default_timeout', label: 'Timeout' },
         { key: 'flow_nodes', label: 'Flow nodes', cls: 'num' },
         { label: '', render: r => can.admin() ? `<button class="small" data-test="${esc(r.target)}">Test</button>` : '' },
-      ]);
+      ]));
       $$('[data-test]').forEach(b => b.onclick = async () => {
         b.disabled = true;
         const r = await act(() => api.rpc('test_target', { _target: b.dataset.test })).finally(() => { b.disabled = false; });
         toast(`${b.dataset.test}: ${r}`, r !== 'ok');
       });
-      $('#pools').innerHTML = table(pools, [
+      keepScroll('#pools', table(pools, [
         { label: 'Pool', render: r => `${esc(r.concurrency_pool)}${r.is_target_pool ? ' <span class="muted">(target)</span>' : ''}` },
         { label: 'Usage', render: r => `<div style="display:flex;gap:8px;align-items:center"><div class="bar-fill"><div style="width:${Math.min(100, 100 * r.workers / Math.max(1, r.max_workers))}%"></div></div>${r.workers}/${r.max_workers}</div>` },
         { key: 'pending_tasks', label: 'Pending', cls: 'num' },
-      ]);
-      const c = control[0] || {};
-      $('#control').innerHTML = `<dl class="kv">
-        ${['workers', 'idle_sleep', 'default_timeout', 'task_keep_duration', 'light_maintenance_sleep', 'heavy_maintenance_sleep', 'self_target', 'self_connection_string', 'self_concurrency', 'default_concurrency_pool_workers', 'debug_log']
-          .map(k => `<dt>${esc(k)}</dt><dd class="${k.includes('connection') ? 'mono' : ''}">${esc(c[k] ?? '')}</dd>`).join('')}
-        <dt>loop routines</dt><dd class="mono">${esc((c.loop_routines || []).join(', '))}</dd>
-        <dt>last maintenance</dt><dd>light ${timeCell(c.last_light_maintenance)}, heavy ${timeCell(c.last_heavy_maintenance)}</dd>
-      </dl>${can.admin() ? `<div style="margin-top:10px"><button class="small" id="dbg">${c.debug_log ? 'Disable' : 'Enable'} debug log</button></div>` : ''}`;
-      if ($('#dbg')) $('#dbg').onclick = () => act(() => api.rpc('set_debug_log', { _enabled: !c.debug_log }), 'Updated', load);
-      $('#workers').innerHTML = table(workers, [
+      ]));
+      keepScroll('#workers', table(workers, [
         { key: 'slot', label: 'Slot', cls: 'num' },
         { key: 'target', label: 'Target' },
         { label: 'Task', render: r => r.task_id ? `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` : '<span class="muted">idle</span>' },
@@ -1536,10 +1618,33 @@ async function pageTargets() {
         { key: 'priority', label: 'Prio', cls: 'num' },
         { key: 'running_for_pretty', label: 'Running for' },
         { label: 'Query', cls: 'trunc mono', render: r => `<span title="${esc(r.query)}">${esc(r.query)}</span>` },
-      ], { empty: 'No busy workers.' });
+      ], { empty: 'No busy workers.' }));
     } catch (e) { $('#targets').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
   };
   $('#allw').onchange = load;
+  await load();
+  every(5000, load);
+}
+
+/* ---------- orchestrator settings */
+
+async function pageServerSettings() {
+  app().innerHTML = head('Settings', `${refreshToggle()}${can.admin() ? '<a class="btn primary" href="#/config">Edit configuration</a>' : ''}`) + `
+    <div class="card settings-card"><h2>Orchestrator settings</h2><div id="control"></div></div>`;
+  bindRefreshToggle();
+  const load = async () => {
+    try {
+      const control = await api.get('control');
+      const c = control[0] || {};
+      $('#control').innerHTML = `<dl class="kv">
+        ${['workers', 'idle_sleep', 'default_timeout', 'task_keep_duration', 'light_maintenance_sleep', 'heavy_maintenance_sleep', 'self_target', 'self_connection_string', 'self_concurrency', 'default_concurrency_pool_workers', 'debug_log']
+          .map(k => `<dt>${esc(k)}</dt><dd class="${k.includes('connection') ? 'mono' : ''}" title="${esc(c[k] ?? '')}">${esc(c[k] ?? '')}</dd>`).join('')}
+        <dt>loop routines</dt><dd class="mono">${esc((c.loop_routines || []).join(', '))}</dd>
+        <dt>last maintenance</dt><dd>light ${timeCell(c.last_light_maintenance)}, heavy ${timeCell(c.last_heavy_maintenance)}</dd>
+      </dl>${can.admin() ? `<div style="margin-top:10px"><button class="small" id="dbg">${c.debug_log ? 'Disable' : 'Enable'} debug log</button></div>` : ''}`;
+      if ($('#dbg')) $('#dbg').onclick = () => act(() => api.rpc('set_debug_log', { _enabled: !c.debug_log }), 'Updated', load);
+    } catch (e) { $('#control').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  };
   await load();
   every(5000, load);
 }
@@ -1723,6 +1828,7 @@ const routes = [
   [/^#\/tasks\/(\d+)$/, m => pageTask(Number(m[1])), 'tasks'],
   [/^#\/targets$/, () => pageTargets(), 'targets'],
   [/^#\/config$/, () => pageConfig(), 'targets'],
+  [/^#\/server-settings$/, () => pageServerSettings(), 'server-settings'],
   [/^#\/log$/, () => pageLog(), 'log'],
   [/^#\/settings$/, () => pageSettings(), 'settings'],
 ];

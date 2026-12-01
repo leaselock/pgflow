@@ -138,6 +138,271 @@ $$ LANGUAGE SQL STABLE;
 
 
 /* ------------------------------------------------------------------------
+ * task statistics rollup (schema pgflow_stats)
+ *
+ * The dashboard and throughput chart need finished / failed task counts per
+ * minute.  Counting them from async.task_complete on every 5s refresh reads
+ * the whole task history.  Instead each finished task is counted once into
+ * pgflow_stats.task_minute and readers add only the small live tail.
+ *
+ * Bookkeeping, by task_id (async.task_task_id_seq, cache 1, so ids are
+ * handed out in time order):
+ *
+ *   hi        every task with task_id < hi has been looked at once: finished
+ *             ones are counted, unfinished ones (running, yielded, deferred,
+ *             queued) went to the pending list
+ *   pending   tasks below hi not finished when looked at; counted (and
+ *             removed) once they finish, dropped if they disappear.  hi
+ *             stops at unfinished tasks less than a minute old, so only
+ *             stragglers end up here, not a burst of queued tasks
+ *   live      readers count finished tasks with task_id >= hi, plus
+ *             finished pending tasks, on the fly
+ *
+ * hi only advances over ids whose inserting transactions are known to be
+ * over.  Each rollup samples (xid horizon, sequence value); a sample is safe
+ * once the current snapshot's xmin has passed its xid horizon (every
+ * transaction that could have taken those ids has ended).  So a transaction
+ * that pushes tasks and commits minutes later is never skipped.
+ *
+ * The rollup runs inside the orchestrator as an async LOOP routine (PostgREST
+ * reads are read only, so readers cannot maintain the cache themselves).  It
+ * runs at most every 5 seconds (every second while catching up), 50000 task
+ * ids per run, and never raises into the orchestrator.
+ * ---------------------------------------------------------------------- */
+
+CREATE SCHEMA IF NOT EXISTS pgflow_stats;
+REVOKE ALL ON SCHEMA pgflow_stats FROM PUBLIC;
+
+CREATE TABLE IF NOT EXISTS pgflow_stats.task_minute
+(
+  minute TIMESTAMPTZ PRIMARY KEY,
+  finished BIGINT NOT NULL DEFAULT 0,
+  failed BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS pgflow_stats.rollup_state
+(
+  only_row BOOL PRIMARY KEY DEFAULT true CHECK (only_row),
+  hi BIGINT NOT NULL,
+  last_run TIMESTAMPTZ,
+  behind BOOL NOT NULL DEFAULT true
+);
+
+CREATE TABLE IF NOT EXISTS pgflow_stats.rollup_sample
+(
+  taken_at TIMESTAMPTZ PRIMARY KEY,
+  xid_horizon XID8 NOT NULL,
+  seq_value BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pgflow_stats.pending
+(
+  task_id BIGINT PRIMARY KEY
+);
+
+/* start from the oldest task still in history: the first runs backfill it */
+INSERT INTO pgflow_stats.rollup_state(hi)
+SELECT COALESCE(min(task_id), 1) FROM async.task
+ON CONFLICT DO NOTHING;
+
+/* add finished tasks (processed, failed) to the per minute counts */
+CREATE OR REPLACE PROCEDURE pgflow_stats.add_counts(_rows JSONB) AS
+$$
+BEGIN
+  INSERT INTO pgflow_stats.task_minute AS m (minute, finished, failed)
+  SELECT
+    date_trunc('minute', (r->>'processed')::TIMESTAMPTZ),
+    count(*) FILTER (WHERE NOT (r->>'failed')::BOOL),
+    count(*) FILTER (WHERE (r->>'failed')::BOOL)
+  FROM jsonb_array_elements(_rows) r
+  GROUP BY 1
+  ON CONFLICT (minute) DO UPDATE SET
+    finished = m.finished + excluded.finished,
+    failed = m.failed + excluded.failed;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE pgflow_stats.rollup(_force BOOL DEFAULT false) AS
+$$
+DECLARE
+  s pgflow_stats.rollup_state;
+  _chunk BIGINT := 50000;
+  _snap pg_snapshot := pg_current_snapshot();
+  _safe BIGINT;
+  _start BIGINT;
+  _new_hi BIGINT;
+  _rows JSONB;
+BEGIN
+  SELECT * INTO s FROM pgflow_stats.rollup_state FOR UPDATE SKIP LOCKED;
+
+  /* every 5 seconds; every second while catching up.  50000 ids a second
+   * still outpaces the orchestrator.
+   */
+  IF NOT FOUND
+    OR (NOT _force AND s.last_run > clock_timestamp()
+      - CASE WHEN s.behind THEN '1 second' ELSE '5 seconds' END::INTERVAL)
+  THEN
+    RETURN;
+  END IF;
+
+  /* sample now; use the newest earlier sample that is safe */
+  INSERT INTO pgflow_stats.rollup_sample
+  SELECT clock_timestamp(), pg_snapshot_xmax(_snap), last_value
+  FROM async.task_task_id_seq
+  ON CONFLICT DO NOTHING;
+
+  SELECT seq_value INTO _safe
+  FROM pgflow_stats.rollup_sample
+  WHERE
+    xid_horizon <= pg_snapshot_xmin(_snap)
+    AND taken_at < clock_timestamp() - '1 second'::INTERVAL
+  ORDER BY taken_at DESC
+  LIMIT 1;
+
+  IF _safe IS NOT NULL
+  THEN
+    DELETE FROM pgflow_stats.rollup_sample
+    WHERE taken_at < (
+      SELECT max(taken_at) FROM pgflow_stats.rollup_sample WHERE seq_value = _safe);
+
+    /* skip gaps left by deleted history */
+    SELECT GREATEST(s.hi, COALESCE(min(task_id), s.hi)) INTO _start
+    FROM async.task WHERE task_id >= s.hi;
+
+    _new_hi := LEAST(_safe + 1, _start + _chunk);
+
+    /* stop at the first unfinished task less than a minute old: young tasks
+     * stay in the live tail.  Only stragglers (running, yielded or deferred
+     * for over a minute) go to the pending list.  Without this a burst of
+     * queued tasks would all land in pending and every rollup would join
+     * them against task_running while the orchestrator churns it.
+     */
+    _new_hi := LEAST(_new_hi, COALESCE((
+      SELECT min(task_id)
+      FROM async.task_running
+      WHERE
+        task_id >= _start
+        AND task_id < _new_hi
+        AND entered > now() - '1 minute'::INTERVAL), _new_hi));
+
+    IF _new_hi > _start
+    THEN
+      /* one statement, one snapshot: each task is either counted or pending */
+      WITH r AS
+      (
+        SELECT task_id, processed, failed
+        FROM async.task
+        WHERE task_id >= _start AND task_id < _new_hi
+      ),
+      p AS
+      (
+        INSERT INTO pgflow_stats.pending
+        SELECT task_id FROM r WHERE processed IS NULL
+        ON CONFLICT DO NOTHING
+      )
+      SELECT jsonb_agg(jsonb_build_object('processed', processed, 'failed', failed))
+      INTO _rows
+      FROM r
+      WHERE processed IS NOT NULL;
+
+      IF _rows IS NOT NULL
+      THEN
+        CALL pgflow_stats.add_counts(_rows);
+      END IF;
+    END IF;
+
+    s.behind := _new_hi >= _start + _chunk;
+    s.hi := GREATEST(s.hi, _new_hi);
+  END IF;
+
+  /* pending tasks that finished since */
+  WITH d AS
+  (
+    DELETE FROM pgflow_stats.pending p
+    USING async.task t
+    WHERE t.task_id = p.task_id AND t.processed IS NOT NULL
+    RETURNING t.processed, t.failed
+  )
+  SELECT jsonb_agg(jsonb_build_object('processed', processed, 'failed', failed))
+  INTO _rows
+  FROM d;
+
+  IF _rows IS NOT NULL
+  THEN
+    CALL pgflow_stats.add_counts(_rows);
+  END IF;
+
+  /* ... and ones removed from the history without finishing */
+  DELETE FROM pgflow_stats.pending p
+  WHERE NOT EXISTS (SELECT 1 FROM async.task t WHERE t.task_id = p.task_id);
+
+  DELETE FROM pgflow_stats.task_minute WHERE minute < now() - '7 days'::INTERVAL;
+
+  UPDATE pgflow_stats.rollup_state SET
+    hi = s.hi,
+    behind = s.behind,
+    last_run = clock_timestamp();
+
+EXCEPTION WHEN OTHERS THEN
+  /* never take the orchestrator down over statistics */
+  PERFORM async.log('WARNING', 'pgflow_stats.rollup: ' || SQLERRM);
+END;
+$$ LANGUAGE plpgsql;
+
+/* finished / failed tasks per minute since _since: cached minutes plus the
+ * live tail.  Dynamic SQL so the planner sees the real watermark and walks
+ * the task_id index instead of guessing at a parameter.
+ */
+CREATE OR REPLACE FUNCTION pgflow_stats.minute_counts(_since TIMESTAMPTZ)
+  RETURNS TABLE (minute TIMESTAMPTZ, finished BIGINT, failed BIGINT) AS
+$$
+DECLARE
+  _hi BIGINT := COALESCE((SELECT hi FROM pgflow_stats.rollup_state), 0);
+BEGIN
+  RETURN QUERY EXECUTE format($q$
+    SELECT x.minute, sum(x.finished)::BIGINT, sum(x.failed)::BIGINT
+    FROM
+    (
+      SELECT m.minute, m.finished, m.failed
+      FROM pgflow_stats.task_minute m
+      WHERE m.minute >= $1
+      UNION ALL
+      SELECT
+        date_trunc('minute', t.processed),
+        count(*) FILTER (WHERE NOT t.failed),
+        count(*) FILTER (WHERE t.failed)
+      FROM async.task_complete t
+      WHERE t.task_id >= %s AND t.processed >= $1
+      GROUP BY 1
+      UNION ALL
+      SELECT
+        date_trunc('minute', t.processed),
+        count(*) FILTER (WHERE NOT t.failed),
+        count(*) FILTER (WHERE t.failed)
+      FROM pgflow_stats.pending p
+      JOIN async.task_complete t USING (task_id)
+      WHERE t.processed >= $1
+      GROUP BY 1
+    ) x
+    GROUP BY x.minute$q$, _hi)
+  USING _since;
+END;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+/* the live tail is an index range read; parallel workers only add dynamic
+ * shared memory pressure (Docker's 64MB /dev/shm ran out under load) */
+SET max_parallel_workers_per_gather = 0;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgflow_stats FROM PUBLIC;
+REVOKE ALL ON ALL PROCEDURES IN SCHEMA pgflow_stats FROM PUBLIC;
+GRANT USAGE ON SCHEMA pgflow_stats TO pgflow_viewer;
+GRANT EXECUTE ON FUNCTION pgflow_stats.minute_counts(TIMESTAMPTZ) TO pgflow_viewer;
+
+/* run the rollup in the orchestrator loop (no-op if already registered) */
+SELECT async.push_routine('LOOP', 'pgflow_stats.rollup()');
+
+
+/* ------------------------------------------------------------------------
  * read only views (pgflow_viewer)
  * ---------------------------------------------------------------------- */
 
@@ -339,6 +604,19 @@ CREATE OR REPLACE VIEW pgflow_api.tasks AS
     t.task_data->>'node' AS node
   FROM async.task t;
 
+/* demo flows: is the demo code loaded, how many demo.* flows exist */
+CREATE OR REPLACE VIEW pgflow_api.demo AS
+  SELECT
+    /* pg_proc, not to_regprocedure(): callers have no USAGE on schema demo */
+    EXISTS (
+      SELECT 1 FROM pg_proc p
+      WHERE p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'demo')
+        AND p.proname = 'install') AS available,
+    (SELECT count(*) FROM flow.flow_configuration
+     WHERE flow LIKE 'demo.%')::INT AS flows,
+    (SELECT count(*) FROM flow.flow
+     WHERE flow LIKE 'demo.%' AND processed IS NULL)::INT AS running;
+
 CREATE OR REPLACE VIEW pgflow_api.server_log AS
   SELECT server_log AS id, happened, level, message
   FROM async.server_log;
@@ -465,14 +743,8 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
     ) AS flows_failed_24h,
     (SELECT count(*) FROM flow.flow_configuration) AS flow_configs,
     (SELECT count(*) FROM async.target) AS targets,
-    (
-      SELECT count(*) FROM async.task_complete
-      WHERE processed > now() - '1 hour'::INTERVAL
-    ) AS tasks_processed_1h,
-    (
-      SELECT count(*) FROM async.task_complete
-      WHERE processed > now() - '1 hour'::INTERVAL AND failed
-    ) AS tasks_failed_1h,
+    h.tasks_processed_1h,
+    h.tasks_failed_1h,
     (
       SELECT count(*) FROM async.task_running
       WHERE consumed IS NULL AND yielded IS NULL
@@ -483,22 +755,29 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
     ) AS tasks_running,
     (
       SELECT count(*) FROM async.task_running WHERE yielded IS NOT NULL
-    ) AS tasks_yielded;
+    ) AS tasks_yielded
+  FROM
+  (
+    /* the last 60 minutes, current one included, from pgflow_stats */
+    SELECT
+      COALESCE(sum(finished + failed), 0)::BIGINT AS tasks_processed_1h,
+      COALESCE(sum(failed), 0)::BIGINT AS tasks_failed_1h
+    FROM pgflow_stats.minute_counts(date_trunc('minute', now()) - '59 minutes'::INTERVAL)
+  ) h;
 
 /* task throughput per minute for the last hour, for the dashboard chart */
 CREATE OR REPLACE VIEW pgflow_api.task_throughput AS
+  /* cached per minute counts plus the live tail (see pgflow_stats) */
   SELECT
     m.minute,
-    COALESCE(count(t.task_id) FILTER (WHERE NOT t.failed), 0) AS finished,
-    COALESCE(count(t.task_id) FILTER (WHERE t.failed), 0) AS failed
+    COALESCE(c.finished, 0) AS finished,
+    COALESCE(c.failed, 0) AS failed
   FROM generate_series(
     date_trunc('minute', now()) - '59 minutes'::INTERVAL,
     date_trunc('minute', now()),
     '1 minute'::INTERVAL) m(minute)
-  LEFT JOIN async.task_complete t ON
-    t.processed >= m.minute
-    AND t.processed < m.minute + '1 minute'::INTERVAL
-  GROUP BY m.minute
+  LEFT JOIN pgflow_stats.minute_counts(
+    date_trunc('minute', now()) - '59 minutes'::INTERVAL) c USING (minute)
   ORDER BY m.minute;
 
 
@@ -548,6 +827,93 @@ $$
   ))
   FROM flow.flow_configuration c
   WHERE c.flow = _flow;
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
+
+/* source code behind a flow:
+ *   configuration   routines whose body calls configure_flow('<flow>', ...)
+ *   node routine    what a node's task CALLs
+ *   step routine    what the node's steps CALL
+ *   concurrency group
+ * Only routines tied to the flow are exposed.  Routines that are referenced
+ * but do not exist come back with a NULL source.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.flow_code(_flow TEXT)
+  RETURNS JSONB AS
+$$
+  WITH refs AS
+  (
+    SELECT DISTINCT q.routine, q.kind, q.node
+    FROM flow.flow_node fn
+    JOIN flow.node n USING (node)
+    CROSS JOIN LATERAL (VALUES
+      (CASE WHEN NOT n.empty THEN COALESCE(n.node_routine, n.routine, n.node) END,
+        'node routine', n.node),
+      (CASE
+        WHEN n.step_routine IS NOT NULL
+          OR (n.node_routine IS NOT NULL AND n.routine IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM flow.step s WHERE s.node = n.node)
+        THEN COALESCE(n.step_routine, n.routine, n.node)
+      END, 'step routine', n.node)
+    ) q(routine, kind, node)
+    WHERE fn.flow = _flow AND q.routine IS NOT NULL
+    UNION ALL
+    SELECT c.concurrency_group_routine, 'concurrency group', NULL
+    FROM flow.flow_configuration c
+    WHERE c.flow = _flow AND c.concurrency_group_routine IS NOT NULL
+  ),
+  named AS
+  (
+    SELECT
+      r.routine,
+      array_agg(DISTINCT r.kind) AS kinds,
+      array_agg(DISTINCT r.node) FILTER (WHERE r.node IS NOT NULL) AS nodes
+    FROM refs r
+    GROUP BY r.routine
+  ),
+  resolved AS
+  (
+    /* configuration routines, found by their configure_flow() call */
+    SELECT
+      0 AS sort,
+      'configuration' AS role,
+      p.oid::regprocedure::TEXT AS routine,
+      NULL::TEXT[] AS nodes,
+      pg_get_functiondef(p.oid) AS source
+    FROM pg_proc p
+    WHERE
+      p.prokind IN ('f', 'p')
+      AND p.pronamespace NOT IN (
+        'pg_catalog'::regnamespace, 'information_schema'::regnamespace)
+      AND strpos(p.prosrc, 'configure_flow(' || quote_literal(_flow)) > 0
+    UNION ALL
+    SELECT
+      CASE WHEN 'node routine' = ANY(n.kinds) THEN 1 ELSE 2 END,
+      array_to_string(n.kinds, ', '),
+      COALESCE(p.oid::regprocedure::TEXT, n.routine),
+      n.nodes,
+      CASE WHEN p.oid IS NOT NULL THEN pg_get_functiondef(p.oid) END
+    FROM named n
+    LEFT JOIN LATERAL (
+      SELECT p.oid
+      FROM pg_proc p
+      JOIN pg_namespace ns ON ns.oid = p.pronamespace
+      WHERE
+        p.prokind IN ('f', 'p')
+        AND CASE
+          WHEN strpos(n.routine, '.') > 0
+            THEN ns.nspname = split_part(n.routine, '.', 1)
+              AND p.proname = split_part(n.routine, '.', 2)
+          ELSE p.proname = n.routine AND pg_function_is_visible(p.oid)
+        END
+    ) p ON true
+  )
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'role', r.role,
+      'routine', r.routine,
+      'nodes', to_jsonb(r.nodes),
+      'source', r.source)
+    ORDER BY r.sort, r.routine), '[]'::JSONB)
+  FROM resolved r;
 $$ LANGUAGE SQL STABLE SECURITY DEFINER;
 
 /* new log lines since _after_id (NULL: the last 100 lines) */
@@ -941,9 +1307,9 @@ DECLARE
 BEGIN
   PERFORM pgflow_api.require('admin');
 
-  IF _flow IS NULL OR _flow !~ '^[a-z][a-z_0-9]*$'
+  IF _flow IS NULL OR _flow !~ '^[a-z][a-z_0-9]*(\.[a-z][a-z_0-9]*)?$'
   THEN
-    RAISE EXCEPTION 'flow name must match ^[a-z][a-z_0-9]*$';
+    RAISE EXCEPTION 'flow name must be lowercase [a-z][a-z_0-9]*, optionally prefixed (demo.my_flow)';
   END IF;
 
   IF jsonb_typeof(_configuration->'nodes') IS DISTINCT FROM 'array'
@@ -995,6 +1361,60 @@ BEGIN
     _flow, pgflow_api.request_role()));
 
   RETURN pgflow_api.flow_config(_flow);
+END;
+$$ LANGUAGE PLPGSQL SECURITY DEFINER;
+
+/* demo flows (sql/demo_flows.sql): create or remove the demo.* flows.
+ * Loading demo_flows.sql only defines the code; these run demo.install()
+ * and demo.uninstall().
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.install_demo() RETURNS INT AS
+$$
+DECLARE
+  _flows INT;
+BEGIN
+  PERFORM pgflow_api.require('admin');
+
+  IF to_regprocedure('demo.install()') IS NULL
+  THEN
+    RAISE EXCEPTION 'demo code is not loaded in this database (psql -f sql/demo_flows.sql)';
+  END IF;
+
+  CALL demo.install();
+
+  SELECT count(*) INTO _flows
+  FROM flow.flow_configuration
+  WHERE flow LIKE 'demo.%';
+
+  PERFORM async.log(format('%s demo flows installed via pgflow_api by %s',
+    _flows, pgflow_api.request_role()));
+
+  RETURN _flows;
+END;
+$$ LANGUAGE PLPGSQL SECURITY DEFINER;
+
+CREATE OR REPLACE FUNCTION pgflow_api.drop_demo() RETURNS INT AS
+$$
+DECLARE
+  _flows INT;
+BEGIN
+  PERFORM pgflow_api.require('admin');
+
+  IF to_regprocedure('demo.uninstall()') IS NULL
+  THEN
+    RAISE EXCEPTION 'demo code is not loaded in this database';
+  END IF;
+
+  SELECT count(*) INTO _flows
+  FROM flow.flow_configuration
+  WHERE flow LIKE 'demo.%';
+
+  CALL demo.uninstall();
+
+  PERFORM async.log(format('%s demo flows dropped via pgflow_api by %s',
+    _flows, pgflow_api.request_role()));
+
+  RETURN _flows;
 END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
 
@@ -1123,6 +1543,7 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.server_info_internal(),
   pgflow_api.flow_graphviz(BIGINT),
   pgflow_api.flow_config(TEXT),
+  pgflow_api.flow_code(TEXT),
   pgflow_api.tail_log(BIGINT, TEXT, INT)
 TO pgflow_viewer;
 
@@ -1148,7 +1569,9 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.configure_flow(TEXT, JSONB, BOOL),
   pgflow_api.push_task(TEXT, TEXT, INT, TEXT, JSONB, INTERVAL),
   pgflow_api.test_target(TEXT),
-  pgflow_api.set_debug_log(BOOL)
+  pgflow_api.set_debug_log(BOOL),
+  pgflow_api.install_demo(),
+  pgflow_api.drop_demo()
 TO pgflow_admin;
 
 /* let PostgREST pick up the changes */

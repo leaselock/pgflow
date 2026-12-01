@@ -109,6 +109,13 @@ information it needs to do its work. A callback succeeds by returning and fails
 by raising an exception. On a target with `asynchronous_finish`, it completes
 when something calls `flow.finish()`.
 
+In pgasync's terms, flow tasks always have a routine: a node or step on a
+normal target is style 1 ("run") and on an asynchronous-finish target style 2
+("start, then wait for a callback"). The other two styles, tasks without a
+routine fetched by an external consumer, are pgasync only. See
+[Four ways to run a task](../async/README.md#four-ways-to-run-a-task) for
+the trade-offs.
+
 ### Sub-flows
 
 A node with `"steps_to_flow": "child_flow"` turns each of its steps into a run

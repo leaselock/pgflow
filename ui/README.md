@@ -59,7 +59,7 @@ PGRST_JWT_SECRET=pgflow-dev-secret-change-me-0123456789abcdef \
 
 | Service | What it does |
 |---|---|
-| `db` | Postgres 19 (`PGFLOW_PG_VERSION`, 18 or later). On first start, `deploy/initdb/` installs async, flow and `pgflow_api` from the library source tree, sets the `pgflow_authenticator` password, creates the `SELF` target and loads the demo flows (`sql/demo_flows.sql`). Reachable from the host on port 5433 (`psql -h localhost -p 5433 -U postgres flowdb`). |
+| `db` | Postgres 19 (`PGFLOW_PG_VERSION`, 18 or later). On first start, `deploy/initdb/` installs async, flow and `pgflow_api` from the library source tree, sets the `pgflow_authenticator` password, creates the `SELF` target and loads the demo code (`sql/demo_flows.sql`; install the flows from the console). Reachable from the host on port 5433 (`psql -h localhost -p 5433 -U postgres flowdb`). |
 | `orchestrator` | Keeps `CALL async.main()` running, retrying every 5s. It stands in for a pg_cron watchdog. With it running, the UI's **Stop** acts as a restart; use **Pause** to halt work. |
 | `postgrest` | The API, connected as `pgflow_authenticator`. |
 | `web` | nginx serving the UI and proxying `/api/`. |
@@ -80,24 +80,31 @@ Default credentials are for development only: superuser `postgres`/`postgres`,
   `/var/lib/postgresql`. Changing `PGFLOW_PG_VERSION` starts a new, empty
   cluster next to the old one. It doesn't migrate data; use `pg_upgrade` or a
   dump/restore for that.
-* **Demo flows:** see below; `PGFLOW_DEMO=false` skips them.
+* **Demo flows:** see below; `PGFLOW_DEMO=false` skips loading the demo code.
 
 To point the UI at an existing database instead, use
 `docker-compose.external.yml` (PostgREST + nginx only). It's described below.
 
 ## Demo and stress-test flows
 
-`sql/demo_flows.sql` installs a set of example flows. The Docker stack loads it
-on first start. To install it into any pgflow database, or reinstall it after
-changes:
+`sql/demo_flows.sql` defines a set of example and stress-test flows. Loading it
+only creates the code: schemas `demo` (routines and results) and `demo_wh` (a
+small synthetic warehouse). The Docker stack loads it on first start. To load
+it into any pgflow database, or reload it after changes:
 
 ```sh
 psql -h localhost -p 5433 -U postgres -d flowdb -f sql/demo_flows.sql
 ```
 
-It's idempotent. It creates schemas `demo` (routines and results) and
-`demo_wh` (a small synthetic warehouse). It also merges four targets into the
-async configuration, keeping the existing ones:
+The flows themselves are created on demand. In the console an admin uses
+**Flows → Install demo flows** (and **Drop demo flows** to remove them); from
+SQL it's `CALL demo.install()` and `CALL demo.uninstall()`. Every flow and node
+is named `demo.<name>`, and each flow is configured by its own procedure,
+`demo.configure_<name>()`. A flow's page shows that configuration procedure
+and the source of every node and step routine (**Code** panel).
+
+Installing merges four targets into the async configuration, keeping the
+existing ones:
 
 | Target | Purpose |
 |---|---|
@@ -106,9 +113,14 @@ async configuration, keeping the existing ones:
 | `DEMO_NARROW` | 2 slots, to show pool contention |
 | `DEMO_ASYNC` | asynchronous finish: tasks yield until a callback or child flow finishes them |
 
-A simulated callback service, `demo.callback_pump()`, is registered as an async
-`LOOP` routine. It finishes yielded `DEMO_ASYNC` tasks when they're due, the way an
-external system calling `flow.finish()` would.
+It also registers a simulated callback service, `demo.callback_pump()`, as an
+async `LOOP` routine. It finishes yielded `DEMO_ASYNC` tasks when they're due,
+the way an external system calling `flow.finish()` would.
+
+Dropping removes every `demo.*` flow, its nodes and its run history, and
+unregisters the callback pump. It refuses while a demo run is still running.
+The demo targets, routines and tables stay, so the flows can be reinstalled at
+any time.
 
 Run any demo from the UI (**Flows → Run**) with `{}` for defaults, or with the
 arguments below. `SELECT * FROM demo.catalog` lists them all, with example and
@@ -116,22 +128,28 @@ failure-inducing arguments.
 
 | Flow | What it exercises | Arguments (defaults) |
 |---|---|---|
-| `stress_step_fanout` | one node pushing N dynamic steps | `steps` 500, `sleep_ms` 0, `fail_pct` 0 |
-| `stress_dag_wide` | 122 node layered DAG, many ready nodes at once | `sleep_ms`, `fail_pct` |
-| `stress_dag_deep` | 60 node chain: per-hop scheduling latency | `sleep_ms` |
-| `stress_subflows` | N child flows via `steps_to_flow` | `children` 50 |
-| `stress_async_raw` | N raw async tasks (`SELECT 0` / `pg_sleep`), bypassing flow | `tasks` 2000, `sleep_ms` 0, `target` |
-| `stress_pool_contention` | 32-slot and 2-slot targets side by side | `wide_steps` 400, `narrow_steps` 40, `*_sleep_ms` |
-| `stress_async_callbacks` | N yielded tasks finished by callbacks | `steps` 300, `max_delay_ms` 3000, `fail_pct` 5 |
-| `etl_nightly` | source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows` |
-| `matview_refresh` | dependent materialized views refreshed in order | `sleep_ms` |
-| `partition_maintenance` | create daily partitions ahead, ingest, drop past retention | `days_ahead` 7, `retain_days` 14, `history_days` 21 |
-| `backfill_chunked` | chunked column backfill, verify, enforce NOT NULL | `rows` 200000, `chunk` 10000 |
-| `tenant_fanout` | one child flow per tenant, then a summary | `tenants` 12, `fail_tenant` |
-| `wait_for_upstream` | sensor that defers (not blocks) until another system is ready | `export_delay_s` 8, `poll_s` 2, `max_attempts` 15, `never_export` |
-| `timeout_and_cleanup` | node timeout with a `continue_on_failure` cleanup | `job_s` 30 |
-| `best_effort_fanout` | partial success with `all_steps_must_complete: false` | `partners` 40, `fail_pct` 15 |
-| `demo_pipeline` | the original small example | `fail_part` |
+| `demo.stress_step_fanout` | one node pushing N dynamic steps | `steps` 500, `sleep_ms` 0, `fail_pct` 0 |
+| `demo.stress_dag_wide` | 122 node layered DAG, many ready nodes at once | `sleep_ms`, `fail_pct` |
+| `demo.stress_dag_deep` | 60 node chain: per-hop scheduling latency | `sleep_ms` |
+| `demo.stress_subflows` | N child flows via `steps_to_flow` | `children` 50 |
+| `demo.stress_async_raw` | N raw async tasks (`SELECT 0` / `pg_sleep`), bypassing flow | `tasks` 2000, `sleep_ms` 0, `target` |
+| `demo.stress_pool_contention` | 32-slot and 2-slot targets side by side | `wide_steps` 400, `narrow_steps` 40, `*_sleep_ms` |
+| `demo.stress_async_callbacks` | N yielded tasks finished by callbacks | `steps` 300, `max_delay_ms` 3000, `fail_pct` 5 |
+| `demo.stress_async_insert` | async per-task overhead: N tiny single-row `INSERT` tasks (into `demo_wh.async_insert_test`) pushed straight onto the queue with `async.push_tasks`, drained, then verified | `rows` 100000, `target` |
+| `demo.stress_step_tree` | N dynamic steps spread over a 100 node tree, 10 levels deep | `steps` 100000, `sleep_ms`, `fail_pct` |
+| `demo.stress_async_select` | async per-task overhead with no work: N literal `SELECT 0` tasks pushed with `async.push_tasks`, drained, then verified | `tasks` 100000, `target` |
+| `demo.stress_step_tree_select` | flow per-step overhead: `demo.stress_step_tree` with every step calling `demo.noop` (`PERFORM 0`) | `steps` 100000 |
+| `demo.stress_queue` | queue mode: N tasks without a query claimed by consumer steps with `CALL async.get_tasks_wait()`, acknowledged (`mode` `ack`, target `DEMO_QUEUE_ACK`) or fetch and forget (`fetch`, `DEMO_QUEUE_FETCH`); verifies exactly once delivery and that the pool tracker returns to zero | `tasks` 100000, `consumers` 4, `batch` 500, `mode` ack |
+| `demo.etl_nightly` | source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows` |
+| `demo.matview_refresh` | dependent materialized views refreshed in order | `sleep_ms` |
+| `demo.partition_maintenance` | create daily partitions ahead, ingest, drop past retention | `days_ahead` 7, `retain_days` 14, `history_days` 21 |
+| `demo.backfill_chunked` | chunked column backfill, verify, enforce NOT NULL | `rows` 200000, `chunk` 10000 |
+| `demo.tenant_fanout` | one child flow per tenant, then a summary | `tenants` 12, `fail_tenant` |
+| `demo.wait_for_upstream` | sensor that defers (not blocks) until another system is ready | `export_delay_s` 8, `poll_s` 2, `max_attempts` 15, `never_export` |
+| `demo.timeout_and_cleanup` | node timeout with a `continue_on_failure` cleanup | `job_s` 30 |
+| `demo.best_effort_fanout` | partial success with `all_steps_must_complete: false` | `partners` 40, `fail_pct` 15 |
+| `demo.pipeline` | the original small example | `fail_part` |
+| `demo.cleanup` | removes the data the demos leave behind: truncates the `demo_wh` tables, drops `demo_wh.event` / `demo_wh.account`, empties the materialized views and sensor/callback state, and deletes finished async-only stress batch tasks. Refuses while another demo flow runs. Flow configurations and run history stay | `results` (false): also clear `demo.stress_results` |
 
 Other useful pieces:
 
@@ -140,40 +158,52 @@ Other useful pieces:
 * **`demo.dag_config(prefix, layers, width, extra_parent_pct)`** generates
   layered DAG configurations, for example
   `SELECT flow.configure_flow('big_dag', demo.dag_config('bd', 20, 10, 50))`.
-* **`SELECT demo.launch('stress_dag_wide', 10)`** starts 10 concurrent runs.
+* **`demo.tree_config(prefix, depth, nodes [, step_routine])`** generates a
+  tree configuration (level l has about 2l-1 nodes, one parent each), as used
+  by `demo.stress_step_tree` and `demo.stress_step_tree_select`.
+* **`SELECT demo.launch('demo.stress_dag_wide', 10)`** starts 10 concurrent runs.
 * **Stress results:** each stress flow ends with a report node that writes to
   `demo.stress_results` and to the server log: tasks, failures, wall time,
   tasks/s, queue latency (avg and p95) and run time.
 
-Baselines measured on an idle orchestrator (PG16 in a small container, one
-flow at a time):
+100,000 task runs, 2026-11-30, PostgreSQL 19 in Docker Desktop on an Apple
+M3 laptop (8 CPUs, 8 GB), one flow at a time, nothing polling the database.
+Method, caveats and a comparison with other queues are in the pgasync
+README's Performance section.
+
+| Flow | Result |
+|---|---|
+| `demo.stress_async_select` | 7,500–10,400 tasks/s processed once plans are realigned, about 7,000 average with `light_maintenance_sleep` at 5 seconds and no manual `ANALYZE` (per-second peaks to 12,800); pushed at 90,000–103,000 tasks/s |
+| `demo.stress_async_insert` | about 10% below `stress_async_select` measured back to back |
+| `demo.stress_step_tree_select` | about 56% of the async rate measured back to back: flow's per-step overhead |
+| `demo.stress_queue` | `ack` mode about 5,900 tasks/s, `fetch` mode about 3,700 tasks/s with 4 consumers; every task delivered exactly once, pool tracker back to zero |
+
+Both async stress demos record the push rate next to the processing rate in
+their `demo.stress_results` notes (`demo.push_rate()`).
+
+Earlier baselines, measured on an idle orchestrator (PG16 in a small
+container, one flow at a time):
 
 | Flow | Arguments | Tasks | Seconds | Tasks/s |
 |---|---|---|---|---|
-| `stress_dag_deep` | defaults | 60 | 0.24 | ~250 (≈4 ms per hop) |
-| `stress_dag_wide` | defaults | 121 | 0.29 | ~410 |
-| `stress_step_fanout` | `steps` 2000 | 2001 | 2.3 | ~870 |
-| `stress_async_raw` | `tasks` 10000 | 10000 | 11.2 | ~890 |
-| `stress_async_callbacks` | `steps` 1000, `max_delay_ms` 2000 | 1001 | 3.5 | ~290 |
-| `stress_subflows` | `children` 100 | 401 | 1.1 | ~360 |
+| `demo.stress_dag_deep` | defaults | 60 | 0.24 | ~250 (≈4 ms per hop) |
+| `demo.stress_dag_wide` | defaults | 121 | 0.29 | ~410 |
+| `demo.stress_step_fanout` | `steps` 2000 | 2001 | 2.3 | ~870 |
+| `demo.stress_async_raw` | `tasks` 10000 | 10000 | 11.2 | ~890 |
+| `demo.stress_async_callbacks` | `steps` 1000, `max_delay_ms` 2000 | 1001 | 3.5 | ~290 |
+| `demo.stress_subflows` | `children` 100 | 401 | 1.1 | ~360 |
 
 With all demos running at once (23 flows), per-hop latency on the deep chain
 rose from about 4 ms to about 225 ms.
 
 ### Library behaviour the demos surface
 
-* **Timed-out tasks don't trigger dependents.** `reap_tasks` now finishes
-  timed-out tasks as `CANCELED`, but flow's `on_flow_task_complete` trigger only
-  handles `FINISHED`, `FAILED`, `TIMED_OUT` and `DOA`. So in
-  `timeout_and_cleanup` the cleanup node (`continue_on_failure`) never runs and
-  the flow just ends. Using `TIMED_OUT` in `reap_tasks` would match the trigger.
-* **`flow.defer()` can be lost (race).** `async.defer` queues the DEFERRED
-  request in the calling routine's own, uncommitted transaction, while
-  `wait_for_latch` commits its latch through dblink. The orchestrator can
-  release the latch, then reap the returning task as FINISHED before it sees
-  the deferral. This happened in about 1 of 8 sensor runs.
-  `wait_for_upstream` detects it (consume fails with a clear message), and
-  `stress_async_raw` guards its report against it.
+* **Timed-out tasks used to skip their dependents, and `flow.defer()` could
+  be lost under load.** Both are fixed in current pgasync (`reap_tasks`; see
+  `lib/patches/PATCHES.md`). A database installed before the fix still has
+  them until the scripts are re-run. The async stress demos' verify / report
+  nodes still wait for their batch to drain themselves, so they stay correct
+  on older installs.
 * **Dense DAGs are slow to configure.** `flow.configure_flow` runs
   `walk_flow`, which enumerates every root-to-node path, and
   `set_terminate_on_failure` is roughly quadratic in those. A 12×10 layered DAG
@@ -186,6 +216,34 @@ rose from about 4 ms to about 225 ms.
   briefly lag; the stress report waits for it to settle.
 * **Concurrent ETL runs share staging.** `etl_nightly` uses shared staging
   tables, as most warehouses do, so run one at a time.
+
+## Console performance
+
+The console polls every 5 seconds, so its queries run constantly while a page
+is open. On a large task history they can compete with the orchestrator:
+
+* **Task counts are cached per minute.** The dashboard and throughput chart
+  read `pgflow_stats.task_minute`, maintained by `pgflow_stats.rollup()`,
+  which `pgflow_api.sql` registers as an async `LOOP` routine (PostgREST reads
+  are read only, so the readers can't maintain it). Each finished task is
+  counted once, keyed by `task_id` with a watermark; readers add only the live
+  tail (tasks above the watermark, mostly under a minute old). The rollup runs
+  every 5 seconds (every second while catching up), 50,000 task ids per run.
+  It adds about 15 µs per orchestrator cycle and a few milliseconds per run
+  during a 100k burst. With 4 million tasks of history, the chart query takes
+  about 1.6 ms and the dashboard about 3 ms (2.4 s and 0.18 s originally).
+  In an A/B test (100,000 `SELECT 0` tasks, 4 runs each, `ANALYZE` after
+  each push) throughput averaged 8,264 tasks/s with the rollup and 8,546
+  without, a 3% difference inside the run-to-run spread (7,564–9,255); the
+  median per-second rate was identical (9,680). Every cached count matched a
+  full scan (4.8 million tasks).
+* **The Tasks grid reads by index.** It needs `async.interval_pretty()` to be
+  `IMMUTABLE` (current pgasync); otherwise "latest 100 tasks" sorts the whole
+  history (about 4 s on 700k tasks).
+* **Close idle console tabs when benchmarking.** Each open page adds requests
+  every 5 seconds.
+* **Docker:** `deploy/docker-compose.yml` gives the database a 1 GB `/dev/shm`
+  (`PGFLOW_SHM_SIZE`). Docker's 64 MB default ran out under stress tests.
 
 ## Install against an existing database
 
@@ -319,7 +377,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 ```
 sql/pgflow_api.sql         API schema, roles, grants
 sql/pg_cron_watchdog.sql   optional orchestrator watchdog
-sql/demo_flows.sql         demo and stress-test flows (schemas demo, demo_wh)
+sql/demo_flows.sql         demo and stress-test code (schemas demo, demo_wh); demo.install() creates the flows
 web/                       index.html, app.js, app.css, vendor/viz-global.js (MIT)
 deploy/docker-compose.yml  self-contained stack (db, orchestrator, postgrest, web)
 deploy/docker-compose.external.yml  postgrest + web against an existing database

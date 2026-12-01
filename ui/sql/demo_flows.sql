@@ -2,30 +2,47 @@
  * pgflow demo flows
  * =================
  *
- * Demonstration and stress-test flows for pgasync + pgflow.  Install into a
- * database that already has async, flow (and optionally pgflow_api):
+ * Demonstration and stress-test flows for pgasync + pgflow.  Load the code
+ * into a database that already has async, flow (and optionally pgflow_api):
  *
  *   psql -v ON_ERROR_STOP=1 -f demo_flows.sql
  *
- * Idempotent: re-running replaces routines and flow configurations.  Every
- * flow takes optional JSON arguments (see demo.catalog or the README); run
- * one with defaults from the UI with {} or from SQL:
+ * Loading this file only defines the demo routines and tables; it does not
+ * create any flows or touch the async configuration.  The flows are created
+ * and removed on demand, from the pgflow console (Flows page, admin role) or
+ * from SQL:
  *
- *   SELECT flow.create_flow('etl_nightly', '{}');
- *   SELECT demo.launch('stress_dag_wide', 5);         -- 5 concurrent runs
+ *   CALL demo.install();     -- targets, callback pump, every demo.* flow
+ *   CALL demo.uninstall();   -- removes demo.* flows, nodes and run history
+ *
+ * Every flow and node is named demo.<name>.  Each flow is configured by its
+ * own procedure, demo.configure_<name>(), so the configuration can be read
+ * (and copied) as code; the console shows it on the flow's page.
+ *
+ * Idempotent: re-running this file replaces the routines, re-running
+ * demo.install() replaces the flow configurations.  Every flow takes optional
+ * JSON arguments (see demo.catalog or the README); run one with defaults from
+ * the UI with {} or from SQL:
+ *
+ *   SELECT flow.create_flow('demo.etl_nightly', '{}');
+ *   SELECT demo.launch('demo.stress_dag_wide', 5);    -- 5 concurrent runs
  *   SELECT * FROM demo.stress_results ORDER BY 1 DESC; -- stress measurements
  *
  * Objects:
  *   schema demo     routines, the simulated callback service, stress results
  *   schema demo_wh  a small synthetic warehouse the "real work" flows operate on
  *
- * Targets (created/merged into the async configuration, existing targets and
- * pools are preserved):
+ * Targets (created/merged into the async configuration by demo.install();
+ * existing targets and pools are preserved, demo.uninstall() leaves them):
  *   SELF         general work in this database (normally created by async)
  *   DEMO_WIDE    32 concurrent slots, used for throughput tests
  *   DEMO_NARROW  2 concurrent slots, used to show pool contention
  *   DEMO_ASYNC   asynchronous finish: tasks yield until something calls
  *                async.finish / flow.finish (callbacks, child flows)
+ *   DEMO_QUEUE_ACK    queue mode, fetch and acknowledge: tasks without a
+ *                     query, fetched with async.get_tasks(), then
+ *                     async.finish()ed (2000 slots)
+ *   DEMO_QUEUE_FETCH  queue mode, fetch and forget: finished by the fetch
  */
 
 \set ON_ERROR_STOP 1
@@ -38,7 +55,7 @@ CREATE SCHEMA IF NOT EXISTS demo_wh;
  * targets
  * ------------------------------------------------------------------------- */
 
-DO
+CREATE OR REPLACE PROCEDURE demo.configure_targets() AS
 $targets$
 DECLARE
   _cs TEXT;
@@ -67,7 +84,8 @@ BEGIN
       FROM async.target t
       WHERE
         t.target != (SELECT self_target FROM async.control)
-        AND t.target NOT IN ('SELF', 'DEMO_WIDE', 'DEMO_NARROW', 'DEMO_ASYNC')),
+        AND t.target NOT IN ('SELF', 'DEMO_WIDE', 'DEMO_NARROW', 'DEMO_ASYNC',
+          'DEMO_QUEUE_ACK', 'DEMO_QUEUE_FETCH')),
       '[]'::JSONB)
     || jsonb_build_array(
       jsonb_build_object('target', 'SELF', 'connection_string', _cs,
@@ -77,7 +95,12 @@ BEGIN
       jsonb_build_object('target', 'DEMO_NARROW', 'connection_string', _cs,
         'max_concurrency', 2),
       jsonb_build_object('target', 'DEMO_ASYNC', 'connection_string', _cs,
-        'max_concurrency', 50, 'asynchronous_finish', true)),
+        'max_concurrency', 50, 'asynchronous_finish', true),
+      /* queue mode targets: tasks without a query, fetched by consumers with
+       * async.get_tasks() (no connection needed) */
+      jsonb_build_object('target', 'DEMO_QUEUE_ACK', 'max_concurrency', 2000,
+        'asynchronous_finish', true, 'default_timeout', '5 minutes'),
+      jsonb_build_object('target', 'DEMO_QUEUE_FETCH', 'max_concurrency', 2000)),
     'concurrency_pools',
     COALESCE((
       SELECT jsonb_agg(to_jsonb(p))
@@ -87,7 +110,7 @@ BEGIN
 
   PERFORM async.configure(_cfg);
 END;
-$targets$;
+$targets$ LANGUAGE plpgsql;
 
 
 /* ---------------------------------------------------------------------------
@@ -189,6 +212,44 @@ $$
 $$ LANGUAGE SQL;
 
 
+/* enqueue rate of an async batch: tasks / spread of their entered times
+ * (entered = clock_timestamp() at insert).  Reported next to the processing
+ * rate so pushing work and doing it are measured separately.
+ */
+CREATE OR REPLACE FUNCTION demo.push_rate(_batch TEXT) RETURNS TEXT AS
+$$
+  SELECT format('pushed %s tasks in %ss = %s tasks/s',
+    count(*),
+    round(extract(epoch FROM max(entered) - min(entered))::NUMERIC, 3),
+    round(count(*) / NULLIF(extract(epoch FROM max(entered) - min(entered)), 0)))
+  FROM async.task
+  WHERE task_data->>'demo_batch' = _batch;
+$$ LANGUAGE SQL STABLE;
+
+/* wait (up to _max_polls x 0.5s) until an async batch (task_data demo_batch)
+ * has drained; _waited returns the number of polls.  Commits between polls:
+ * one long transaction would pin an old snapshot, so vacuum could not prune
+ * the dead task rows the orchestrator churns through and every orchestrator
+ * cycle would slow down (measured ~100x on a 100k task batch).  Only callable
+ * from a top-level CALL, which is how async runs task queries.
+ */
+CREATE OR REPLACE PROCEDURE demo.await_batch(
+  _batch TEXT,
+  INOUT _waited INT DEFAULT 0,
+  _max_polls INT DEFAULT 3600) AS
+$$
+BEGIN
+  _waited := 0;
+  WHILE _waited < _max_polls AND EXISTS (
+    SELECT 1 FROM async.task_running WHERE task_data->>'demo_batch' = _batch)
+  LOOP
+    COMMIT;
+    PERFORM pg_sleep(0.5);
+    _waited := _waited + 1;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
 /* ---------------------------------------------------------------------------
  * simulated callback service (for asynchronous-finish targets)
  *
@@ -258,7 +319,6 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT async.push_routine('LOOP', 'demo.callback_pump()');
 
 
 /* ---------------------------------------------------------------------------
@@ -383,16 +443,21 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('stress_step_fanout', $j$
-{
-  "nodes": [
-    {"node": "ssf_fanout", "target": "DEMO_WIDE",
-     "node_routine": "demo.ssf_plan", "step_routine": "demo.work",
-     "all_steps_must_complete": false},
-    {"node": "ssf_report", "target": "SELF", "routine": "demo.stress_report",
-     "dependencies": [{"parent": "ssf_fanout", "continue_on_failure": true}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_stress_step_fanout() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_step_fanout', $j$
+  {
+    "nodes": [
+      {"node": "demo.ssf_fanout", "target": "DEMO_WIDE",
+       "node_routine": "demo.ssf_plan", "step_routine": "demo.work",
+       "all_steps_must_complete": false},
+      {"node": "demo.ssf_report", "target": "SELF", "routine": "demo.stress_report",
+       "dependencies": [{"parent": "demo.ssf_fanout", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- stress_dag_wide --------------------------------------------------------
@@ -437,32 +502,42 @@ RETURNS JSONB AS $$
     ) q));
 $$ LANGUAGE SQL IMMUTABLE;
 
-SELECT flow.configure_flow('stress_dag_wide', demo.dag_config('sdw', 12, 10, 50));
+CREATE OR REPLACE PROCEDURE demo.configure_stress_dag_wide() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_dag_wide', demo.dag_config('demo.sdw', 12, 10, 50));
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- stress_dag_deep --------------------------------------------------------
  * A 60 node chain: measures per-hop scheduling latency (wall time / 60).
  *   sleep_ms (0)
  */
-SELECT flow.configure_flow('stress_dag_deep', jsonb_build_object('nodes',
-  (
-    SELECT jsonb_agg(n)
-    FROM
+CREATE OR REPLACE PROCEDURE demo.configure_stress_dag_deep() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_dag_deep', jsonb_build_object('nodes',
     (
-      SELECT jsonb_build_object(
-        'node', format('sdd_%s', lpad(i::TEXT, 3, '0')),
-        'target', 'SELF',
-        'routine', 'demo.work',
-        'dependencies',
-        CASE WHEN i > 1 THEN jsonb_build_array(jsonb_build_object('parent',
-          format('sdd_%s', lpad((i - 1)::TEXT, 3, '0'))))
-        END) AS n
-      FROM generate_series(1, 60) i
-      UNION ALL
-      SELECT '{"node": "sdd_report", "target": "SELF", "routine": "demo.stress_report",
-        "dependencies": [{"parent": "sdd_060", "continue_on_failure": true}]}'::JSONB
-    ) q
-  )));
+      SELECT jsonb_agg(n)
+      FROM
+      (
+        SELECT jsonb_build_object(
+          'node', format('demo.sdd_%s', lpad(i::TEXT, 3, '0')),
+          'target', 'SELF',
+          'routine', 'demo.work',
+          'dependencies',
+          CASE WHEN i > 1 THEN jsonb_build_array(jsonb_build_object('parent',
+            format('demo.sdd_%s', lpad((i - 1)::TEXT, 3, '0'))))
+          END) AS n
+        FROM generate_series(1, 60) i
+        UNION ALL
+        SELECT '{"node": "demo.sdd_report", "target": "SELF", "routine": "demo.stress_report",
+          "dependencies": [{"parent": "demo.sdd_060", "continue_on_failure": true}]}'::JSONB
+      ) q
+    )));
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- stress_async_raw -------------------------------------------------------
@@ -511,30 +586,29 @@ DECLARE
   _waited INT := 0;
 BEGIN
   /* normally already drained (sar_wait); guards against a lost deferral */
-  WHILE _waited < 600 AND EXISTS (
-    SELECT 1 FROM async.task_running
-    WHERE task_data->>'demo_batch' = 'sar-' || _args.flow_id)
-  LOOP
-    PERFORM pg_sleep(0.5);
-    _waited := _waited + 1;
-  END LOOP;
+  CALL demo.await_batch('sar-' || _args.flow_id, _waited, 600);
 
   CALL demo.record_stress(_args, 'sar-' || _args.flow_id,
     'raw async tasks' || CASE WHEN _waited > 0 THEN ', report waited for drain' ELSE '' END);
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('stress_async_raw', $j$
-{
-  "nodes": [
-    {"node": "sar_push", "target": "SELF", "routine": "demo.sar_push"},
-    {"node": "sar_wait", "target": "SELF", "routine": "demo.sar_wait",
-     "node_timeout": "30 minutes",
-     "dependencies": [{"parent": "sar_push"}]},
-    {"node": "sar_report", "target": "SELF", "routine": "demo.sar_report",
-     "dependencies": [{"parent": "sar_wait"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_stress_async_raw() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_async_raw', $j$
+  {
+    "nodes": [
+      {"node": "demo.sar_push", "target": "SELF", "routine": "demo.sar_push"},
+      {"node": "demo.sar_wait", "target": "SELF", "routine": "demo.sar_wait",
+       "node_timeout": "30 minutes",
+       "dependencies": [{"parent": "demo.sar_push"}]},
+      {"node": "demo.sar_report", "target": "SELF", "routine": "demo.sar_report",
+       "dependencies": [{"parent": "demo.sar_wait"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- stress_pool_contention -------------------------------------------------
@@ -559,21 +633,26 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('stress_pool_contention', $j$
-{
-  "nodes": [
-    {"node": "spc_start", "target": "SELF", "routine": "demo.noop"},
-    {"node": "spc_wide", "target": "DEMO_WIDE",
-     "node_routine": "demo.spc_plan_wide", "step_routine": "demo.work",
-     "dependencies": [{"parent": "spc_start"}]},
-    {"node": "spc_narrow", "target": "DEMO_NARROW",
-     "node_routine": "demo.spc_plan_narrow", "step_routine": "demo.work",
-     "dependencies": [{"parent": "spc_start"}]},
-    {"node": "spc_report", "target": "SELF", "routine": "demo.stress_report",
-     "dependencies": [{"parent": "spc_wide", "continue_on_failure": true},
-                      {"parent": "spc_narrow", "continue_on_failure": true}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_stress_pool_contention() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_pool_contention', $j$
+  {
+    "nodes": [
+      {"node": "demo.spc_start", "target": "SELF", "routine": "demo.noop"},
+      {"node": "demo.spc_wide", "target": "DEMO_WIDE",
+       "node_routine": "demo.spc_plan_wide", "step_routine": "demo.work",
+       "dependencies": [{"parent": "demo.spc_start"}]},
+      {"node": "demo.spc_narrow", "target": "DEMO_NARROW",
+       "node_routine": "demo.spc_plan_narrow", "step_routine": "demo.work",
+       "dependencies": [{"parent": "demo.spc_start"}]},
+      {"node": "demo.spc_report", "target": "SELF", "routine": "demo.stress_report",
+       "dependencies": [{"parent": "demo.spc_wide", "continue_on_failure": true},
+                        {"parent": "demo.spc_narrow", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- stress_async_callbacks -------------------------------------------------
@@ -601,17 +680,22 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('stress_async_callbacks', $j$
-{
-  "nodes": [
-    {"node": "sac_requests", "target": "DEMO_ASYNC", "synchronous": true,
-     "node_routine": "demo.sac_plan", "step_routine": "demo.sac_request",
-     "all_steps_must_complete": false, "track_yielded": "none",
-     "step_timeout": "5 minutes"},
-    {"node": "sac_report", "target": "SELF", "routine": "demo.stress_report",
-     "dependencies": [{"parent": "sac_requests", "continue_on_failure": true}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_stress_async_callbacks() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_async_callbacks', $j$
+  {
+    "nodes": [
+      {"node": "demo.sac_requests", "target": "DEMO_ASYNC", "synchronous": true,
+       "node_routine": "demo.sac_plan", "step_routine": "demo.sac_request",
+       "all_steps_must_complete": false, "track_yielded": "none",
+       "step_timeout": "5 minutes"},
+      {"node": "demo.sac_report", "target": "SELF", "routine": "demo.stress_report",
+       "dependencies": [{"parent": "demo.sac_requests", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- stress_subflows --------------------------------------------------------
@@ -627,26 +711,539 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('stress_subflow_child', $j$
-{
-  "nodes": [
-    {"node": "ssc_a", "target": "SELF", "routine": "demo.work"},
-    {"node": "ssc_b", "target": "SELF", "routine": "demo.work",
-     "dependencies": [{"parent": "ssc_a"}]},
-    {"node": "ssc_c", "target": "SELF", "routine": "demo.work",
-     "dependencies": [{"parent": "ssc_b"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_stress_subflow_child() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_subflow_child', $j$
+  {
+    "nodes": [
+      {"node": "demo.ssc_a", "target": "SELF", "routine": "demo.work"},
+      {"node": "demo.ssc_b", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.ssc_a"}]},
+      {"node": "demo.ssc_c", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.ssc_b"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('stress_subflows', $j$
-{
-  "nodes": [
-    {"node": "ssub_spawn", "target": "DEMO_ASYNC", "synchronous": true,
-     "node_routine": "demo.ssub_plan", "steps_to_flow": "stress_subflow_child"},
-    {"node": "ssub_report", "target": "SELF", "routine": "demo.stress_report",
-     "dependencies": [{"parent": "ssub_spawn", "continue_on_failure": true}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_stress_subflows() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_subflows', $j$
+  {
+    "nodes": [
+      {"node": "demo.ssub_spawn", "target": "DEMO_ASYNC", "synchronous": true,
+       "node_routine": "demo.ssub_plan", "steps_to_flow": "demo.stress_subflow_child"},
+      {"node": "demo.ssub_report", "target": "SELF", "routine": "demo.stress_report",
+       "dependencies": [{"parent": "demo.ssub_spawn", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
+/* --- stress_async_insert ----------------------------------------------------
+ * Measures the per-task overhead of the async module itself: N small, simple
+ * tasks (each a single-row INSERT into demo_wh.async_insert_test) pushed
+ * straight onto the queue with async.push_tasks(), no flow steps involved.
+ * The work per task is trivial, so the recorded tasks/s and queue latency are
+ * almost entirely async's cost to queue, dispatch, run and finish a task.  A
+ * sensor waits for the batch to drain and a verify node checks every row
+ * arrived exactly once.
+ *   rows (100000), target ("DEMO_WIDE"), priority (0)
+ */
+CREATE TABLE IF NOT EXISTS demo_wh.async_insert_test
+(
+  flow_id BIGINT,
+  id BIGINT,
+  payload TEXT,
+  inserted TIMESTAMPTZ DEFAULT clock_timestamp(),
+  PRIMARY KEY (flow_id, id)
+);
+
+/* make room: drop rows left by earlier runs that are no longer running */
+CREATE OR REPLACE PROCEDURE demo.sai_prepare(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  DELETE FROM demo_wh.async_insert_test t
+  WHERE NOT EXISTS (
+    SELECT 1 FROM flow.flow f
+    WHERE f.flow_id = t.flow_id AND f.processed IS NULL);
+END;
+$$ LANGUAGE plpgsql;
+
+/* push one single-row insert task per row straight onto the async queue,
+ * 10000 tasks per push_tasks() call */
+CREATE OR REPLACE PROCEDURE demo.sai_push(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _rows BIGINT := demo.arg_int(_args, 'rows', 100000);
+  _target TEXT := COALESCE(demo.args(_args)->>'target', 'DEMO_WIDE');
+  _priority INT := demo.arg_int(_args, 'priority', 0);
+  _batch TEXT := 'sai-' || _args.flow_id;
+  _chunk BIGINT := 10000;
+  _lo BIGINT := 0;
+BEGIN
+  WHILE _lo < _rows
+  LOOP
+    PERFORM async.push_tasks(
+      array_agg(async.task(
+        format(
+          'INSERT INTO demo_wh.async_insert_test(flow_id, id, payload) VALUES (%s, %s, %L)',
+          _args.flow_id, i, md5(i::TEXT)),
+        _target,
+        jsonb_build_object('demo_batch', _batch),
+        _priority)),
+      _source := 'demo.stress_async_insert')
+    FROM generate_series(_lo + 1, least(_lo + _chunk, _rows)) i;
+
+    _lo := _lo + _chunk;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+/* sensor: defer until the batch has drained */
+CREATE OR REPLACE PROCEDURE demo.sai_wait(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM async.task_running
+    WHERE task_data->>'demo_batch' = 'sai-' || _args.flow_id)
+  THEN
+    CALL flow.defer(_args, '1 second');
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+/* every row must have arrived exactly once */
+CREATE OR REPLACE PROCEDURE demo.sai_verify(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _rows BIGINT := demo.arg_int(_args, 'rows', 100000);
+  _found BIGINT;
+  _waited INT := 0;
+BEGIN
+  /* normally already drained (sai_wait).  Under a heavily loaded queue the
+   * library can lose a flow.defer() request and finish the sensor early, so
+   * wait here too (up to 30 minutes) rather than count a partial batch.
+   */
+  CALL demo.await_batch('sai-' || _args.flow_id, _waited);
+
+  SELECT count(*) INTO _found
+  FROM demo_wh.async_insert_test
+  WHERE flow_id = _args.flow_id;
+
+  CALL demo.record_stress(_args, 'sai-' || _args.flow_id,
+    format('%s of %s rows inserted via async.push_tasks; %s%s', _found, _rows,
+      demo.push_rate('sai-' || _args.flow_id),
+      CASE WHEN _waited > 0 THEN '; verify waited for drain' ELSE '' END));
+
+  IF _found != _rows
+  THEN
+    RAISE EXCEPTION 'demo: expected % rows in demo_wh.async_insert_test, found %',
+      _rows, _found;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_stress_async_insert() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_async_insert', $j$
+  {
+    "nodes": [
+      {"node": "demo.sai_prepare", "target": "SELF", "routine": "demo.sai_prepare"},
+      {"node": "demo.sai_push", "target": "SELF", "routine": "demo.sai_push",
+       "dependencies": [{"parent": "demo.sai_prepare"}]},
+      {"node": "demo.sai_wait", "target": "SELF", "routine": "demo.sai_wait",
+       "node_timeout": "30 minutes",
+       "dependencies": [{"parent": "demo.sai_push"}]},
+      {"node": "demo.sai_verify", "target": "SELF", "routine": "demo.sai_verify",
+       "dependencies": [{"parent": "demo.sai_wait"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
+/* --- stress_step_tree -------------------------------------------------------
+ * A tree of ~100 nodes, 10 levels deep (level l has 2l-1 nodes: 1, 3, 5 ...
+ * 19), each node with exactly one parent.  Every node pushes its share of N
+ * dynamic steps when it runs; a node's children start as soon as its own
+ * steps finish, so branches race ahead of each other rather than moving
+ * level by level.  A report node waits for every leaf.
+ *   steps (100000, split evenly across the tree nodes), sleep_ms (0), fail_pct (0)
+ *
+ * demo.tree_config(prefix, depth, nodes [, step_routine]) builds the shape;
+ * the triangle widths (2l-1) are scaled so the node count comes out near
+ * "nodes".  Steps call step_routine (default demo.work).
+ */
+/* the 3 argument version predates _step_routine */
+DROP FUNCTION IF EXISTS demo.tree_config(TEXT, INT, INT);
+
+CREATE OR REPLACE FUNCTION demo.tree_config(
+  _prefix TEXT, _depth INT, _nodes INT, _step_routine TEXT DEFAULT 'demo.work')
+RETURNS JSONB AS $$
+  WITH w AS
+  (
+    SELECT
+      l,
+      greatest(1, round(_nodes * (2 * l - 1)::NUMERIC / (_depth * _depth)))::INT AS width
+    FROM generate_series(1, _depth) l
+  ),
+  n AS
+  (
+    SELECT
+      w.l, i,
+      format('%s_l%s_n%s', _prefix, lpad(w.l::TEXT, 2, '0'), lpad(i::TEXT, 2, '0')) AS node,
+      /* spread the children of level l-1 evenly over level l */
+      CASE WHEN w.l > 1
+        THEN format('%s_l%s_n%s', _prefix, lpad((w.l - 1)::TEXT, 2, '0'),
+          lpad(ceil(i * p.width::NUMERIC / w.width)::TEXT, 2, '0'))
+      END AS parent
+    FROM w
+    CROSS JOIN LATERAL generate_series(1, w.width) i
+    LEFT JOIN w p ON p.l = w.l - 1
+  )
+  SELECT jsonb_build_object('nodes',
+    (
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'node', n.node, 'target', 'DEMO_WIDE',
+          'node_routine', 'demo.stt_plan', 'step_routine', _step_routine,
+          'all_steps_must_complete', false)
+        || CASE WHEN n.parent IS NOT NULL
+          THEN jsonb_build_object('dependencies', jsonb_build_array(
+            jsonb_build_object('parent', n.parent)))
+          ELSE '{}'::JSONB
+        END
+        ORDER BY n.l, n.i)
+      FROM n
+    )
+    || jsonb_build_array(jsonb_build_object(
+      'node', _prefix || '_report', 'target', 'SELF', 'routine', 'demo.stress_report',
+      'dependencies', (
+        SELECT jsonb_agg(jsonb_build_object('parent', c.node, 'continue_on_failure', true)
+          ORDER BY c.node)
+        FROM n c
+        WHERE NOT EXISTS (SELECT 1 FROM n k WHERE k.parent = c.node))))
+  );
+$$ LANGUAGE SQL IMMUTABLE;
+
+/* push this node's share of the steps */
+CREATE OR REPLACE PROCEDURE demo.stt_plan(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tree_nodes INT;
+BEGIN
+  SELECT count(*) INTO _tree_nodes
+  FROM flow.flow_node
+  WHERE flow = _args.flow AND node NOT LIKE '%\_report';
+
+  CALL demo.push_n_steps(_args,
+    ceil(demo.arg_int(_args, 'steps', 100000)::NUMERIC / greatest(1, _tree_nodes))::INT,
+    jsonb_build_object('sleep_ms', demo.arg_num(_args, 'sleep_ms', 0)));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_stress_step_tree() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_step_tree', demo.tree_config('demo.stt', 10, 100));
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
+/* --- stress_async_select ----------------------------------------------------
+ * The async per-task overhead test with no work at all: like
+ * stress_async_insert, but each of the N tasks is a literal 'SELECT 0'.
+ * Pushed straight onto the queue with async.push_tasks(), no flow steps
+ * involved; a sensor waits for the batch to drain and a verify node checks
+ * every task finished without failing.
+ *   tasks (100000), target ("DEMO_WIDE"), priority (0)
+ */
+CREATE OR REPLACE PROCEDURE demo.sas_push(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tasks BIGINT := demo.arg_int(_args, 'tasks', 100000);
+  _target TEXT := COALESCE(demo.args(_args)->>'target', 'DEMO_WIDE');
+  _priority INT := demo.arg_int(_args, 'priority', 0);
+  _batch TEXT := 'sas-' || _args.flow_id;
+  _chunk BIGINT := 10000;
+  _lo BIGINT := 0;
+BEGIN
+  WHILE _lo < _tasks
+  LOOP
+    PERFORM async.push_tasks(
+      array_agg(async.task(
+        'SELECT 0',
+        _target,
+        jsonb_build_object('demo_batch', _batch),
+        _priority)),
+      _source := 'demo.stress_async_select')
+    FROM generate_series(_lo + 1, least(_lo + _chunk, _tasks));
+
+    _lo := _lo + _chunk;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+/* sensor: defer until the batch has drained */
+CREATE OR REPLACE PROCEDURE demo.sas_wait(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM async.task_running
+    WHERE task_data->>'demo_batch' = 'sas-' || _args.flow_id)
+  THEN
+    CALL flow.defer(_args, '1 second');
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+/* every task must have finished without failing */
+CREATE OR REPLACE PROCEDURE demo.sas_verify(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tasks BIGINT := demo.arg_int(_args, 'tasks', 100000);
+  _done BIGINT;
+  _failed BIGINT;
+  _waited INT := 0;
+BEGIN
+  /* normally already drained (sas_wait); guards against a lost deferral on
+   * pgasync versions without the reaper fix */
+  CALL demo.await_batch('sas-' || _args.flow_id, _waited);
+
+  SELECT count(*), count(*) FILTER (WHERE failed) INTO _done, _failed
+  FROM async.task
+  WHERE task_data->>'demo_batch' = 'sas-' || _args.flow_id;
+
+  CALL demo.record_stress(_args, 'sas-' || _args.flow_id,
+    format('%s of %s SELECT 0 tasks finished via async.push_tasks; %s%s', _done - _failed, _tasks,
+      demo.push_rate('sas-' || _args.flow_id),
+      CASE WHEN _waited > 0 THEN '; verify waited for drain' ELSE '' END));
+
+  IF _done != _tasks OR _failed > 0
+  THEN
+    RAISE EXCEPTION 'demo: expected % SELECT 0 tasks to finish, % did (% failed)',
+      _tasks, _done - _failed, _failed;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_stress_async_select() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_async_select', $j$
+  {
+    "nodes": [
+      {"node": "demo.sas_push", "target": "SELF", "routine": "demo.sas_push"},
+      {"node": "demo.sas_wait", "target": "SELF", "routine": "demo.sas_wait",
+       "node_timeout": "30 minutes",
+       "dependencies": [{"parent": "demo.sas_push"}]},
+      {"node": "demo.sas_verify", "target": "SELF", "routine": "demo.sas_verify",
+       "dependencies": [{"parent": "demo.sas_wait"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
+/* --- stress_step_tree_select ------------------------------------------------
+ * stress_step_tree with no work in the steps: the same 100 node, 10 level
+ * tree and N dynamic steps, but every step calls demo.noop (PERFORM 0), the
+ * closest a flow step gets to 'SELECT 0' (steps always CALL a routine).
+ * Measures flow's own per-step overhead on top of async's.
+ *   steps (100000, split evenly across the tree nodes)
+ */
+CREATE OR REPLACE PROCEDURE demo.configure_stress_step_tree_select() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_step_tree_select',
+    demo.tree_config('demo.sts', 10, 100, 'demo.noop'));
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
+/* --- stress_queue -----------------------------------------------------------
+ * Queue mode end to end: N tasks without a query are pushed to a queue
+ * target, a node starts `consumers` consumer steps, and each consumer claims
+ * batches with CALL async.get_tasks_wait() (committing between claims, so it
+ * never holds a snapshot while waiting) until the batch is drained.  In ack
+ * mode each batch is acknowledged with async.finish().  The verify node checks
+ * every task was delivered exactly once, nothing is left unfinished or failed,
+ * and the target's pool tracker is back to zero.
+ *   tasks (100000), consumers (4, at most 32), batch (500),
+ *   mode ("ack": DEMO_QUEUE_ACK, fetch and acknowledge;
+ *         "fetch": DEMO_QUEUE_FETCH, fetch and forget)
+ */
+CREATE UNLOGGED TABLE IF NOT EXISTS demo.queue_log
+(
+  flow_id BIGINT NOT NULL,
+  task_id BIGINT NOT NULL,
+  consumer INT,
+  got_at TIMESTAMPTZ DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS queue_log_flow_idx ON demo.queue_log(flow_id);
+
+CREATE OR REPLACE FUNCTION demo.sq_target(_args flow.callback_arguments_t)
+  RETURNS TEXT AS
+$$
+  SELECT CASE COALESCE(demo.args(_args)->>'mode', 'ack')
+    WHEN 'fetch' THEN 'DEMO_QUEUE_FETCH'
+    ELSE 'DEMO_QUEUE_ACK'
+  END;
+$$ LANGUAGE SQL STABLE;
+
+CREATE OR REPLACE PROCEDURE demo.sq_push(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tasks BIGINT := demo.arg_int(_args, 'tasks', 100000);
+  _target TEXT := demo.sq_target(_args);
+  _chunk BIGINT := 10000;
+  _lo BIGINT := 0;
+BEGIN
+  WHILE _lo < _tasks
+  LOOP
+    PERFORM async.push_tasks(
+      array_agg(async.task(
+        NULL,
+        _target,
+        jsonb_build_object('demo_batch', 'sq-' || _args.flow_id, 'i', i))),
+      _source := 'demo.stress_queue')
+    FROM generate_series(_lo + 1, least(_lo + _chunk, _tasks)) i;
+
+    _lo := _lo + _chunk;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.sq_plan(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.push_n_steps(_args, least(32, greatest(1, demo.arg_int(_args, 'consumers', 4))));
+END;
+$$ LANGUAGE plpgsql;
+
+/* one consumer: claim, log, (acknowledge), commit, until the batch is done */
+CREATE OR REPLACE PROCEDURE demo.sq_consume(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _target TEXT := demo.sq_target(_args);
+  _batch INT := demo.arg_int(_args, 'batch', 500);
+  _ack BOOL := _target = 'DEMO_QUEUE_ACK';
+  _key TEXT := 'sq-' || _args.flow_id;
+  _consumer INT := (_args.step_arguments->>'i')::INT;
+  _started TIMESTAMPTZ := clock_timestamp();
+  _t JSONB;
+  _ids BIGINT[];
+BEGIN
+  LOOP
+    _t := NULL;
+    CALL async.get_tasks_wait(_target, _batch, '1 second', _t);
+
+    IF _t IS NOT NULL
+    THEN
+      _ids := ARRAY(SELECT (e->>'task_id')::BIGINT FROM jsonb_array_elements(_t) e);
+
+      INSERT INTO demo.queue_log(flow_id, task_id, consumer)
+      SELECT _args.flow_id, unnest(_ids), _consumer;
+
+      IF _ack
+      THEN
+        PERFORM async.finish(_ids, 'FINISHED', NULL);
+      END IF;
+    END IF;
+
+    COMMIT;
+
+    /* done once nothing from this run is left unfinished (one seq scan of
+     * task_running, only when idle) */
+    EXIT WHEN _t IS NULL AND NOT EXISTS (
+      SELECT 1 FROM async.task_running
+      WHERE source = 'demo.stress_queue' AND task_data->>'demo_batch' = _key);
+
+    IF clock_timestamp() - _started > '30 minutes'::INTERVAL
+    THEN
+      RAISE EXCEPTION 'demo: consumer % gave up after 30 minutes', _consumer;
+    END IF;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.sq_verify(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tasks BIGINT := demo.arg_int(_args, 'tasks', 100000);
+  _target TEXT := demo.sq_target(_args);
+  _key TEXT := 'sq-' || _args.flow_id;
+  _received BIGINT;
+  _distinct BIGINT;
+  _unfinished BIGINT;
+  _failed BIGINT;
+  _tracker INT;
+  _pool_tasks BIGINT;
+  _waited INT := 0;
+BEGIN
+  SELECT count(*), count(DISTINCT task_id) INTO _received, _distinct
+  FROM demo.queue_log WHERE flow_id = _args.flow_id;
+
+  SELECT
+    count(*) FILTER (WHERE processed IS NULL),
+    count(*) FILTER (WHERE failed)
+  INTO _unfinished, _failed
+  FROM async.task
+  WHERE source = 'demo.stress_queue' AND task_data->>'demo_batch' = _key;
+
+  /* the tracker is released by the orchestrator (internal query / finish);
+   * give it a few cycles, then it must match what is still in the pool */
+  LOOP
+    SELECT workers INTO _tracker
+    FROM async.concurrency_pool_tracker WHERE concurrency_pool = _target;
+
+    SELECT count(*) INTO _pool_tasks
+    FROM async.task_running
+    WHERE concurrency_pool = _target AND consumed IS NOT NULL;
+
+    EXIT WHEN COALESCE(_tracker, 0) = _pool_tasks OR _waited >= 50;
+    COMMIT;
+    PERFORM pg_sleep(0.1);
+    _waited := _waited + 1;
+  END LOOP;
+
+  CALL demo.record_stress(_args, _key,
+    format('%s mode, %s consumers: %s delivered (%s distinct) of %s, %s unfinished, %s failed, tracker %s for %s dispatched; %s',
+      COALESCE(demo.args(_args)->>'mode', 'ack'), demo.arg_int(_args, 'consumers', 4),
+      _received, _distinct, _tasks, _unfinished, _failed,
+      COALESCE(_tracker, 0), _pool_tasks, demo.push_rate(_key)));
+
+  IF _received != _tasks OR _distinct != _tasks OR _unfinished > 0 OR _failed > 0
+    OR COALESCE(_tracker, 0) != _pool_tasks
+  THEN
+    RAISE EXCEPTION 'demo: queue check failed: % delivered (% distinct) of %, % unfinished, % failed, tracker % vs % dispatched',
+      _received, _distinct, _tasks, _unfinished, _failed, COALESCE(_tracker, 0), _pool_tasks;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_stress_queue() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_queue', $j$
+  {
+    "nodes": [
+      {"node": "demo.sq_push", "target": "SELF", "routine": "demo.sq_push"},
+      {"node": "demo.sq_consumers", "target": "DEMO_WIDE",
+       "node_routine": "demo.sq_plan", "step_routine": "demo.sq_consume",
+       "node_timeout": "35 minutes", "step_timeout": "35 minutes",
+       "dependencies": [{"parent": "demo.sq_push"}]},
+      {"node": "demo.sq_verify", "target": "SELF", "routine": "demo.sq_verify",
+       "dependencies": [{"parent": "demo.sq_consumers"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* ===========================================================================
@@ -926,30 +1523,35 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('etl_nightly', $j$
-{
-  "nodes": [
-    {"node": "etl_generate_source", "target": "SELF", "routine": "demo.etl_generate_source"},
-    {"node": "etl_extract_customers", "target": "SELF", "routine": "demo.etl_extract_customers",
-     "dependencies": [{"parent": "etl_generate_source"}]},
-    {"node": "etl_extract_orders", "target": "SELF", "routine": "demo.etl_extract_orders",
-     "dependencies": [{"parent": "etl_generate_source"}]},
-    {"node": "etl_validate", "target": "SELF", "routine": "demo.etl_validate",
-     "dependencies": [{"parent": "etl_extract_customers"}, {"parent": "etl_extract_orders"}]},
-    {"node": "etl_load_dim", "target": "SELF", "routine": "demo.etl_load_dim",
-     "dependencies": [{"parent": "etl_validate"}]},
-    {"node": "etl_load_fact", "target": "DEMO_WIDE",
-     "node_routine": "demo.etl_plan_fact", "step_routine": "demo.etl_load_fact_day",
-     "dependencies": [{"parent": "etl_load_dim"}]},
-    {"node": "etl_refresh_marts", "target": "SELF", "routine": "demo.etl_refresh_marts",
-     "dependencies": [{"parent": "etl_load_fact"}]},
-    {"node": "etl_analyze", "target": "SELF", "routine": "demo.etl_analyze",
-     "dependencies": [{"parent": "etl_load_fact"}]},
-    {"node": "etl_publish", "target": "SELF", "routine": "demo.etl_publish",
-     "dependencies": [{"parent": "etl_refresh_marts"},
-                      {"parent": "etl_analyze", "continue_on_failure": true}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_etl_nightly() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.etl_nightly', $j$
+  {
+    "nodes": [
+      {"node": "demo.etl_generate_source", "target": "SELF", "routine": "demo.etl_generate_source"},
+      {"node": "demo.etl_extract_customers", "target": "SELF", "routine": "demo.etl_extract_customers",
+       "dependencies": [{"parent": "demo.etl_generate_source"}]},
+      {"node": "demo.etl_extract_orders", "target": "SELF", "routine": "demo.etl_extract_orders",
+       "dependencies": [{"parent": "demo.etl_generate_source"}]},
+      {"node": "demo.etl_validate", "target": "SELF", "routine": "demo.etl_validate",
+       "dependencies": [{"parent": "demo.etl_extract_customers"}, {"parent": "demo.etl_extract_orders"}]},
+      {"node": "demo.etl_load_dim", "target": "SELF", "routine": "demo.etl_load_dim",
+       "dependencies": [{"parent": "demo.etl_validate"}]},
+      {"node": "demo.etl_load_fact", "target": "DEMO_WIDE",
+       "node_routine": "demo.etl_plan_fact", "step_routine": "demo.etl_load_fact_day",
+       "dependencies": [{"parent": "demo.etl_load_dim"}]},
+      {"node": "demo.etl_refresh_marts", "target": "SELF", "routine": "demo.etl_refresh_marts",
+       "dependencies": [{"parent": "demo.etl_load_fact"}]},
+      {"node": "demo.etl_analyze", "target": "SELF", "routine": "demo.etl_analyze",
+       "dependencies": [{"parent": "demo.etl_load_fact"}]},
+      {"node": "demo.etl_publish", "target": "SELF", "routine": "demo.etl_publish",
+       "dependencies": [{"parent": "demo.etl_refresh_marts"},
+                        {"parent": "demo.etl_analyze", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- matview_refresh --------------------------------------------------------
@@ -965,7 +1567,7 @@ SELECT flow.configure_flow('etl_nightly', $j$
 CREATE OR REPLACE PROCEDURE demo.mv_refresh(_args flow.callback_arguments_t) AS
 $$
 DECLARE
-  _mv TEXT := 'demo_wh.' || replace(_args.node, 'mvr_', 'mv_');
+  _mv TEXT := 'demo_wh.' || replace(split_part(_args.node, '.', 2), 'mvr_', 'mv_');
 BEGIN
   CALL demo.sleep_ms(demo.arg_num(_args, 'sleep_ms', 0));
   EXECUTE 'REFRESH MATERIALIZED VIEW ' || _mv;
@@ -987,19 +1589,24 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('matview_refresh', $j$
-{
-  "nodes": [
-    {"node": "mvr_daily_sales", "target": "SELF", "routine": "demo.mv_refresh"},
-    {"node": "mvr_monthly_sales", "target": "SELF", "routine": "demo.mv_refresh",
-     "dependencies": [{"parent": "mvr_daily_sales"}]},
-    {"node": "mvr_region_daily", "target": "SELF", "routine": "demo.mv_refresh"},
-    {"node": "mvr_customer_ltv", "target": "SELF", "routine": "demo.mv_refresh"},
-    {"node": "mvr_snapshot", "target": "SELF", "routine": "demo.mv_snapshot",
-     "dependencies": [{"parent": "mvr_monthly_sales"}, {"parent": "mvr_region_daily"},
-                      {"parent": "mvr_customer_ltv"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_matview_refresh() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.matview_refresh', $j$
+  {
+    "nodes": [
+      {"node": "demo.mvr_daily_sales", "target": "SELF", "routine": "demo.mv_refresh"},
+      {"node": "demo.mvr_monthly_sales", "target": "SELF", "routine": "demo.mv_refresh",
+       "dependencies": [{"parent": "demo.mvr_daily_sales"}]},
+      {"node": "demo.mvr_region_daily", "target": "SELF", "routine": "demo.mv_refresh"},
+      {"node": "demo.mvr_customer_ltv", "target": "SELF", "routine": "demo.mv_refresh"},
+      {"node": "demo.mvr_snapshot", "target": "SELF", "routine": "demo.mv_snapshot",
+       "dependencies": [{"parent": "demo.mvr_monthly_sales"}, {"parent": "demo.mvr_region_daily"},
+                        {"parent": "demo.mvr_customer_ltv"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- partition_maintenance --------------------------------------------------
@@ -1108,22 +1715,27 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('partition_maintenance', $j$
-{
-  "nodes": [
-    {"node": "pm_ensure_parent", "target": "SELF", "routine": "demo.pm_ensure_parent"},
-    {"node": "pm_create_partitions", "target": "SELF",
-     "node_routine": "demo.pm_plan_partitions", "step_routine": "demo.pm_create_partition",
-     "dependencies": [{"parent": "pm_ensure_parent"}]},
-    {"node": "pm_ingest_today", "target": "SELF", "routine": "demo.pm_ingest_today",
-     "dependencies": [{"parent": "pm_create_partitions"}]},
-    {"node": "pm_drop_expired", "target": "SELF",
-     "node_routine": "demo.pm_plan_drop", "step_routine": "demo.pm_drop_partition",
-     "dependencies": [{"parent": "pm_create_partitions"}]},
-    {"node": "pm_analyze", "target": "SELF", "routine": "demo.pm_analyze",
-     "dependencies": [{"parent": "pm_ingest_today"}, {"parent": "pm_drop_expired"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_partition_maintenance() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.partition_maintenance', $j$
+  {
+    "nodes": [
+      {"node": "demo.pm_ensure_parent", "target": "SELF", "routine": "demo.pm_ensure_parent"},
+      {"node": "demo.pm_create_partitions", "target": "SELF",
+       "node_routine": "demo.pm_plan_partitions", "step_routine": "demo.pm_create_partition",
+       "dependencies": [{"parent": "demo.pm_ensure_parent"}]},
+      {"node": "demo.pm_ingest_today", "target": "SELF", "routine": "demo.pm_ingest_today",
+       "dependencies": [{"parent": "demo.pm_create_partitions"}]},
+      {"node": "demo.pm_drop_expired", "target": "SELF",
+       "node_routine": "demo.pm_plan_drop", "step_routine": "demo.pm_drop_partition",
+       "dependencies": [{"parent": "demo.pm_create_partitions"}]},
+      {"node": "demo.pm_analyze", "target": "SELF", "routine": "demo.pm_analyze",
+       "dependencies": [{"parent": "demo.pm_ingest_today"}, {"parent": "demo.pm_drop_expired"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- backfill_chunked -------------------------------------------------------
@@ -1213,19 +1825,24 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('backfill_chunked', $j$
-{
-  "nodes": [
-    {"node": "bf_prepare", "target": "SELF", "routine": "demo.bf_prepare"},
-    {"node": "bf_backfill", "target": "DEMO_WIDE",
-     "node_routine": "demo.bf_plan_chunks", "step_routine": "demo.bf_chunk",
-     "dependencies": [{"parent": "bf_prepare"}]},
-    {"node": "bf_verify", "target": "SELF", "routine": "demo.bf_verify",
-     "dependencies": [{"parent": "bf_backfill"}]},
-    {"node": "bf_enforce", "target": "SELF", "routine": "demo.bf_enforce",
-     "dependencies": [{"parent": "bf_verify"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_backfill_chunked() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.backfill_chunked', $j$
+  {
+    "nodes": [
+      {"node": "demo.bf_prepare", "target": "SELF", "routine": "demo.bf_prepare"},
+      {"node": "demo.bf_backfill", "target": "DEMO_WIDE",
+       "node_routine": "demo.bf_plan_chunks", "step_routine": "demo.bf_chunk",
+       "dependencies": [{"parent": "demo.bf_prepare"}]},
+      {"node": "demo.bf_verify", "target": "SELF", "routine": "demo.bf_verify",
+       "dependencies": [{"parent": "demo.bf_backfill"}]},
+      {"node": "demo.bf_enforce", "target": "SELF", "routine": "demo.bf_enforce",
+       "dependencies": [{"parent": "demo.bf_verify"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- tenant_fanout ----------------------------------------------------------
@@ -1268,7 +1885,7 @@ DECLARE
 BEGIN
   CALL demo.sleep_ms(demo.arg_num(_args, 'sleep_ms', 300));
 
-  IF _tenant = _args.flow_arguments->>'fail_tenant' AND _args.node = 'ts_transform'
+  IF _tenant = _args.flow_arguments->>'fail_tenant' AND _args.node = 'demo.ts_transform'
   THEN
     RAISE EXCEPTION 'demo: tenant % has malformed source data', _tenant;
   END IF;
@@ -1304,26 +1921,36 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('tenant_sync', $j$
-{
-  "nodes": [
-    {"node": "ts_extract", "target": "SELF", "routine": "demo.tenant_stage"},
-    {"node": "ts_transform", "target": "SELF", "routine": "demo.tenant_stage",
-     "dependencies": [{"parent": "ts_extract"}]},
-    {"node": "ts_load", "target": "SELF", "routine": "demo.tenant_stage",
-     "dependencies": [{"parent": "ts_transform"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_tenant_sync() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.tenant_sync', $j$
+  {
+    "nodes": [
+      {"node": "demo.ts_extract", "target": "SELF", "routine": "demo.tenant_stage"},
+      {"node": "demo.ts_transform", "target": "SELF", "routine": "demo.tenant_stage",
+       "dependencies": [{"parent": "demo.ts_extract"}]},
+      {"node": "demo.ts_load", "target": "SELF", "routine": "demo.tenant_stage",
+       "dependencies": [{"parent": "demo.ts_transform"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('tenant_fanout', $j$
-{
-  "nodes": [
-    {"node": "tf_tenants", "target": "DEMO_ASYNC", "synchronous": true,
-     "node_routine": "demo.tf_list_tenants", "steps_to_flow": "tenant_sync"},
-    {"node": "tf_summarize", "target": "SELF", "routine": "demo.tf_summarize",
-     "dependencies": [{"parent": "tf_tenants"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_tenant_fanout() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.tenant_fanout', $j$
+  {
+    "nodes": [
+      {"node": "demo.tf_tenants", "target": "DEMO_ASYNC", "synchronous": true,
+       "node_routine": "demo.tf_list_tenants", "steps_to_flow": "demo.tenant_sync"},
+      {"node": "demo.tf_summarize", "target": "SELF", "routine": "demo.tf_summarize",
+       "dependencies": [{"parent": "demo.tf_tenants"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- wait_for_upstream ------------------------------------------------------
@@ -1403,16 +2030,21 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('wait_for_upstream', $j$
-{
-  "nodes": [
-    {"node": "wfu_upstream_export", "target": "SELF", "routine": "demo.wfu_upstream"},
-    {"node": "wfu_wait_for_export", "target": "SELF", "routine": "demo.wfu_sensor",
-     "node_timeout": "10 minutes"},
-    {"node": "wfu_consume", "target": "SELF", "routine": "demo.wfu_consume",
-     "dependencies": [{"parent": "wfu_upstream_export"}, {"parent": "wfu_wait_for_export"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_wait_for_upstream() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.wait_for_upstream', $j$
+  {
+    "nodes": [
+      {"node": "demo.wfu_upstream_export", "target": "SELF", "routine": "demo.wfu_upstream"},
+      {"node": "demo.wfu_wait_for_export", "target": "SELF", "routine": "demo.wfu_sensor",
+       "node_timeout": "10 minutes"},
+      {"node": "demo.wfu_consume", "target": "SELF", "routine": "demo.wfu_consume",
+       "dependencies": [{"parent": "demo.wfu_upstream_export"}, {"parent": "demo.wfu_wait_for_export"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- timeout_and_cleanup ----------------------------------------------------
@@ -1432,17 +2064,22 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('timeout_and_cleanup', $j$
-{
-  "nodes": [
-    {"node": "tc_long_job", "target": "SELF", "routine": "demo.tc_long_job",
-     "node_timeout": "5 seconds"},
-    {"node": "tc_cleanup", "target": "SELF", "routine": "demo.work",
-     "dependencies": [{"parent": "tc_long_job", "continue_on_failure": true}]},
-    {"node": "tc_publish", "target": "SELF", "routine": "demo.work",
-     "dependencies": [{"parent": "tc_long_job"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_timeout_and_cleanup() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.timeout_and_cleanup', $j$
+  {
+    "nodes": [
+      {"node": "demo.tc_long_job", "target": "SELF", "routine": "demo.tc_long_job",
+       "node_timeout": "5 seconds"},
+      {"node": "demo.tc_cleanup", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.tc_long_job", "continue_on_failure": true}]},
+      {"node": "demo.tc_publish", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.tc_long_job"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- best_effort_fanout -----------------------------------------------------
@@ -1486,7 +2123,7 @@ BEGIN
       FILTER (WHERE failed) AS failed_partners
   INTO r
   FROM flow.v_flow_task
-  WHERE flow_id = _args.flow_id AND node = 'bef_notify' AND NOT is_node;
+  WHERE flow_id = _args.flow_id AND node = 'demo.bef_notify' AND NOT is_node;
 
   PERFORM async.log(format('demo best_effort_fanout #%s: %s of %s partners notified%s',
     _args.flow_id, r.total - r.failed, r.total,
@@ -1494,16 +2131,21 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT flow.configure_flow('best_effort_fanout', $j$
-{
-  "nodes": [
-    {"node": "bef_notify", "target": "DEMO_WIDE",
-     "node_routine": "demo.bef_plan", "step_routine": "demo.bef_notify",
-     "all_steps_must_complete": false},
-    {"node": "bef_report", "target": "SELF", "routine": "demo.bef_report",
-     "dependencies": [{"parent": "bef_notify"}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_best_effort_fanout() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.best_effort_fanout', $j$
+  {
+    "nodes": [
+      {"node": "demo.bef_notify", "target": "DEMO_WIDE",
+       "node_routine": "demo.bef_plan", "step_routine": "demo.bef_notify",
+       "all_steps_must_complete": false},
+      {"node": "demo.bef_report", "target": "SELF", "routine": "demo.bef_report",
+       "dependencies": [{"parent": "demo.bef_notify"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* --- demo_pipeline ----------------------------------------------------------
@@ -1551,21 +2193,185 @@ END;
 $$ LANGUAGE plpgsql;
 
 /* "empty": false is explicit: configure_flow keeps old values for omitted keys */
-SELECT flow.configure_flow('demo_pipeline', $j$
-{
-  "nodes": [
-    {"node": "demo_extract", "target": "SELF", "routine": "demo.extract"},
-    {"node": "demo_transform", "target": "SELF", "empty": false,
-     "node_routine": "demo.transform", "step_routine": "demo.transform_part",
-     "steps": [{"part": 1}, {"part": 2}, {"part": 3},
-               {"part": 4}, {"part": 5}, {"part": 6}],
-     "dependencies": [{"parent": "demo_extract"}]},
-    {"node": "demo_load", "target": "SELF", "routine": "demo.load",
-     "dependencies": [{"parent": "demo_transform"}]},
-    {"node": "demo_report", "target": "SELF", "routine": "demo.report",
-     "dependencies": [{"parent": "demo_load", "continue_on_failure": true}]}
-  ]
-}$j$);
+CREATE OR REPLACE PROCEDURE demo.configure_pipeline() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.pipeline', $j$
+  {
+    "nodes": [
+      {"node": "demo.extract", "target": "SELF", "routine": "demo.extract"},
+      {"node": "demo.transform", "target": "SELF", "empty": false,
+       "node_routine": "demo.transform", "step_routine": "demo.transform_part",
+       "steps": [{"part": 1}, {"part": 2}, {"part": 3},
+                 {"part": 4}, {"part": 5}, {"part": 6}],
+       "dependencies": [{"parent": "demo.extract"}]},
+      {"node": "demo.load", "target": "SELF", "routine": "demo.load",
+       "dependencies": [{"parent": "demo.transform"}]},
+      {"node": "demo.report", "target": "SELF", "routine": "demo.report",
+       "dependencies": [{"parent": "demo.load", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
+/* ===========================================================================
+ * MAINTENANCE
+ * ======================================================================== */
+
+/* --- cleanup ----------------------------------------------------------------
+ * Removes the data the demo flows leave behind, so the database is back to a
+ * freshly installed state.  The flow configurations, routines and run history
+ * are untouched (use demo.uninstall() / Drop demo flows for those).
+ *
+ *   check --+-> warehouse -> matviews --+-> report
+ *           +-> state ------------------+
+ *           +-> task_history -----------+
+ *           +-> results ----------------+
+ *
+ *   warehouse     truncate the demo_wh tables, drop the tables flows create at
+ *                 run time (demo_wh.event and its partitions, demo_wh.account)
+ *   matviews      refresh the demo_wh materialized views (now empty)
+ *   state         sensor / upstream signals, pending simulated callbacks
+ *   task_history  finished async tasks pushed by the async-only stress demos
+ *                 (stress_async_raw / _insert / _select); flow tasks stay
+ *                 with their run history
+ *   results       demo.stress_results, only with {"results": true}
+ *
+ * Refuses to run while any other demo flow is running: those runs would be
+ * using the data.
+ */
+CREATE OR REPLACE PROCEDURE demo.cln_check(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _running TEXT;
+BEGIN
+  SELECT string_agg(format('%s #%s', flow, flow_id), ', ' ORDER BY flow_id)
+  INTO _running
+  FROM flow.flow
+  WHERE
+    flow LIKE 'demo.%'
+    AND processed IS NULL
+    AND flow_id != _args.flow_id
+    /* child flows of this run, if any, are not "other" runs */
+    AND parent_flow_id IS DISTINCT FROM _args.flow_id;
+
+  IF _running IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'demo cleanup: other demo flows are running (%); wait or cancel them first',
+      _running;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.cln_warehouse(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  TRUNCATE
+    demo_wh.src_customer, demo_wh.src_order,
+    demo_wh.stg_customer, demo_wh.stg_order,
+    demo_wh.dim_customer, demo_wh.fact_order,
+    demo_wh.etl_run_log, demo_wh.dashboard_snapshot,
+    demo_wh.tenant_sync_log, demo_wh.async_insert_test;
+
+  TRUNCATE demo.queue_log;
+
+  /* created by the flows themselves (pm_ensure_parent, bf_prepare) */
+  DROP TABLE IF EXISTS demo_wh.event CASCADE;
+  DROP TABLE IF EXISTS demo_wh.account;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.cln_matviews(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _mv TEXT;
+BEGIN
+  FOR _mv IN
+    SELECT format('%I.%I', schemaname, matviewname)
+    FROM pg_matviews
+    WHERE schemaname = 'demo_wh'
+    ORDER BY matviewname
+  LOOP
+    EXECUTE 'REFRESH MATERIALIZED VIEW ' || _mv;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.cln_state(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  DELETE FROM demo.upstream_signal;
+  DELETE FROM demo.sensor_attempt;
+  DELETE FROM demo.pending_callback;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.cln_task_history(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _n BIGINT;
+BEGIN
+  DELETE FROM async.task
+  WHERE
+    processed IS NOT NULL
+    AND source IN (
+      'demo.stress_async_raw', 'demo.stress_async_insert', 'demo.stress_async_select',
+      'demo.stress_queue');
+
+  GET DIAGNOSTICS _n = ROW_COUNT;
+  PERFORM async.log(format('demo cleanup: removed %s finished demo batch tasks', _n));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.cln_results(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  IF COALESCE((demo.args(_args)->>'results')::BOOL, false)
+  THEN
+    DELETE FROM demo.stress_results;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.cln_report(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  PERFORM async.log(format(
+    'demo cleanup #%s: demo_wh is %s, %s stress results kept',
+    _args.flow_id,
+    pg_size_pretty((
+      SELECT sum(pg_total_relation_size(c.oid))
+      FROM pg_class c
+      WHERE c.relnamespace = 'demo_wh'::regnamespace AND c.relkind IN ('r', 'm'))),
+    (SELECT count(*) FROM demo.stress_results)));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_cleanup() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.cleanup', $j$
+  {
+    "nodes": [
+      {"node": "demo.cln_check", "target": "SELF", "routine": "demo.cln_check"},
+      {"node": "demo.cln_warehouse", "target": "SELF", "routine": "demo.cln_warehouse",
+       "dependencies": [{"parent": "demo.cln_check"}]},
+      {"node": "demo.cln_matviews", "target": "SELF", "routine": "demo.cln_matviews",
+       "dependencies": [{"parent": "demo.cln_warehouse"}]},
+      {"node": "demo.cln_state", "target": "SELF", "routine": "demo.cln_state",
+       "dependencies": [{"parent": "demo.cln_check"}]},
+      {"node": "demo.cln_task_history", "target": "SELF", "routine": "demo.cln_task_history",
+       "dependencies": [{"parent": "demo.cln_check"}]},
+      {"node": "demo.cln_results", "target": "SELF", "routine": "demo.cln_results",
+       "dependencies": [{"parent": "demo.cln_check"}]},
+      {"node": "demo.cln_report", "target": "SELF", "routine": "demo.cln_report",
+       "dependencies": [{"parent": "demo.cln_matviews"}, {"parent": "demo.cln_state"},
+                        {"parent": "demo.cln_task_history"}, {"parent": "demo.cln_results"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
 
 
 /* ===========================================================================
@@ -1581,56 +2387,77 @@ CREATE TABLE IF NOT EXISTS demo.catalog
   failure_arguments JSONB
 );
 
+/* rows from versions before the demo. prefix */
+DELETE FROM demo.catalog WHERE flow NOT LIKE 'demo.%';
+
 INSERT INTO demo.catalog(flow, category, description, example_arguments, failure_arguments)
 VALUES
-  ('demo_pipeline', 'basics',
+  ('demo.pipeline', 'basics',
    'extract -> 6 parallel transform steps -> load -> report',
    '{}', '{"fail_part": 3}'),
-  ('stress_step_fanout', 'stress: flow',
+  ('demo.stress_step_fanout', 'stress: flow',
    'one node pushes N dynamic steps on a 32 slot target',
    '{"steps": 500, "sleep_ms": 0}', '{"steps": 500, "fail_pct": 10}'),
-  ('stress_dag_wide', 'stress: flow',
+  ('demo.stress_dag_wide', 'stress: flow',
    '122 node DAG (12 layers x 10), 1-2 dependencies per node',
    '{"sleep_ms": 0}', '{"fail_pct": 5}'),
-  ('stress_dag_deep', 'stress: flow',
+  ('demo.stress_dag_deep', 'stress: flow',
    '60 node chain: wall time / 60 = per-hop scheduling latency',
    '{"sleep_ms": 0}', NULL),
-  ('stress_subflows', 'stress: flow',
+  ('demo.stress_subflows', 'stress: flow',
    'fan out into N child flows (steps_to_flow), each a 3 node chain',
    '{"children": 50}', NULL),
-  ('stress_async_raw', 'stress: async',
+  ('demo.stress_async_raw', 'stress: async',
    'push N raw async tasks (select 0 / pg_sleep), wait for drain, measure',
    '{"tasks": 2000, "sleep_ms": 0}', NULL),
-  ('stress_pool_contention', 'stress: async',
+  ('demo.stress_pool_contention', 'stress: async',
    '400 short steps on a 32 slot target alongside 40 slow steps on a 2 slot target',
    '{"wide_steps": 400, "narrow_steps": 40}', NULL),
-  ('stress_async_callbacks', 'stress: async',
+  ('demo.stress_async_insert', 'stress: async',
+   'async per-task overhead: N tiny single-row INSERT tasks pushed with async.push_tasks, drained, verified',
+   '{"rows": 100000}', NULL),
+  ('demo.stress_step_tree', 'stress: flow',
+   '100k dynamic steps spread over a 100 node tree, 10 levels deep',
+   '{"steps": 100000, "sleep_ms": 0}', '{"steps": 100000, "fail_pct": 1}'),
+  ('demo.stress_async_select', 'stress: async',
+   'async per-task overhead with no work: N literal SELECT 0 tasks pushed with async.push_tasks, drained, verified',
+   '{"tasks": 100000}', NULL),
+  ('demo.stress_step_tree_select', 'stress: flow',
+   'flow per-step overhead: 100k PERFORM 0 steps spread over a 100 node tree, 10 levels deep',
+   '{"steps": 100000}', NULL),
+  ('demo.stress_queue', 'stress: async',
+   'queue mode: N tasks without a query claimed by consumer steps with async.get_tasks_wait(), acknowledged (mode ack) or fetch and forget (mode fetch); checks exactly once delivery and the pool tracker',
+   '{"tasks": 100000, "consumers": 4, "mode": "ack"}', NULL),
+  ('demo.stress_async_callbacks', 'stress: async',
    'N yielded tasks finished by simulated callbacks 0..3s later',
    '{"steps": 300, "max_delay_ms": 3000, "fail_pct": 5}', '{"fail_pct": 30}'),
-  ('etl_nightly', 'orchestration',
+  ('demo.etl_nightly', 'orchestration',
    'generate source -> extract -> data quality gate -> dims -> per-day fact load -> marts + analyze -> publish',
    '{"orders": 20000, "days": 14}', '{"inject_bad_rows": true}'),
-  ('matview_refresh', 'orchestration',
+  ('demo.matview_refresh', 'orchestration',
    'refresh dependent materialized views in order, independent ones in parallel, then snapshot',
    '{"sleep_ms": 500}', NULL),
-  ('partition_maintenance', 'orchestration',
+  ('demo.partition_maintenance', 'orchestration',
    'create daily partitions ahead, ingest, drop partitions past retention, analyze',
    '{"days_ahead": 7, "retain_days": 14}', NULL),
-  ('backfill_chunked', 'orchestration',
+  ('demo.backfill_chunked', 'orchestration',
    'backfill a new column in key-range chunks, verify, enforce NOT NULL',
    '{"rows": 200000, "chunk": 10000}', NULL),
-  ('tenant_fanout', 'orchestration',
+  ('demo.tenant_fanout', 'orchestration',
    'one child flow per tenant (extract -> transform -> load), then summarize',
    '{"tenants": 12}', '{"tenants": 12, "fail_tenant": "t03"}'),
-  ('wait_for_upstream', 'orchestration',
+  ('demo.wait_for_upstream', 'orchestration',
    'sensor waits (deferring, not blocking) for another system''s export, then consumes it',
    '{"export_delay_s": 8}', '{"never_export": true, "max_attempts": 5}'),
-  ('timeout_and_cleanup', 'orchestration',
-   'a job exceeds its 5s timeout; cleanup should still run and publish is skipped (see README: timed-out tasks currently finish as CANCELED, which flow does not process)',
+  ('demo.timeout_and_cleanup', 'orchestration',
+   'a job exceeds its 5s timeout; the continue_on_failure cleanup still runs and publish is skipped (needs current pgasync: older versions finish timed-out tasks as CANCELED and skip the cleanup)',
    '{}', NULL),
-  ('best_effort_fanout', 'orchestration',
+  ('demo.best_effort_fanout', 'orchestration',
    'notify 40 partners, tolerate failures, report what needs a retry',
-   '{"partners": 40, "fail_pct": 15}', NULL)
+   '{"partners": 40, "fail_pct": 15}', NULL),
+  ('demo.cleanup', 'maintenance',
+   'remove the data the demos leave behind (demo_wh tables, run-time tables, sensor state, async batch task history); {"results": true} also clears stress results',
+   '{}', NULL)
 ON CONFLICT (flow) DO UPDATE SET
   category = excluded.category,
   description = excluded.description,
@@ -1643,3 +2470,88 @@ CREATE OR REPLACE VIEW demo.v_stress_results AS
   FROM demo.stress_results r
   LEFT JOIN flow.flow f USING (flow_id)
   ORDER BY r.stress_result_id DESC;
+
+
+/* ===========================================================================
+ * install / uninstall
+ * ======================================================================== */
+
+/* create (or refresh) the demo targets, the callback pump and every demo
+ * flow.  Child flows (steps_to_flow) are configured before their parents.
+ */
+CREATE OR REPLACE PROCEDURE demo.install() AS
+$$
+BEGIN
+  CALL demo.configure_targets();
+
+  /* finishes simulated callbacks; async re-reads loop routines every cycle */
+  PERFORM async.push_routine('LOOP', 'demo.callback_pump()');
+
+  CALL demo.configure_pipeline();
+  CALL demo.configure_stress_step_fanout();
+  CALL demo.configure_stress_dag_wide();
+  CALL demo.configure_stress_dag_deep();
+  CALL demo.configure_stress_subflow_child();
+  CALL demo.configure_stress_subflows();
+  CALL demo.configure_stress_async_raw();
+  CALL demo.configure_stress_pool_contention();
+  CALL demo.configure_stress_async_callbacks();
+  CALL demo.configure_stress_async_insert();
+  CALL demo.configure_stress_step_tree();
+  CALL demo.configure_stress_async_select();
+  CALL demo.configure_stress_step_tree_select();
+  CALL demo.configure_stress_queue();
+  CALL demo.configure_etl_nightly();
+  CALL demo.configure_matview_refresh();
+  CALL demo.configure_partition_maintenance();
+  CALL demo.configure_backfill_chunked();
+  CALL demo.configure_tenant_sync();
+  CALL demo.configure_tenant_fanout();
+  CALL demo.configure_wait_for_upstream();
+  CALL demo.configure_timeout_and_cleanup();
+  CALL demo.configure_best_effort_fanout();
+  CALL demo.configure_cleanup();
+END;
+$$ LANGUAGE plpgsql;
+
+/* remove every demo.* flow, its nodes and its run history, and stop the
+ * callback pump.  Refuses while a demo flow is running (cancel it first).
+ * The demo targets are left in place (they are part of the shared async
+ * configuration and may be in use), as are the demo routines and tables.
+ */
+CREATE OR REPLACE PROCEDURE demo.uninstall() AS
+$$
+DECLARE
+  _running INT;
+BEGIN
+  SELECT count(*) INTO _running
+  FROM flow.flow
+  WHERE flow LIKE 'demo.%' AND processed IS NULL;
+
+  IF _running > 0
+  THEN
+    RAISE EXCEPTION 'demo: % demo flow run(s) still running; cancel them first',
+      _running;
+  END IF;
+
+  DELETE FROM flow.arguments a
+  USING flow.flow f
+  WHERE a.flow_id = f.flow_id AND f.flow LIKE 'demo.%';
+
+  DELETE FROM flow.flow WHERE flow LIKE 'demo.%';
+
+  /* cascades to flow_node and dependency_configuration */
+  DELETE FROM flow.flow_configuration WHERE flow LIKE 'demo.%';
+
+  /* nodes are shared between flows: only remove ones no flow still uses */
+  DELETE FROM flow.node n
+  WHERE
+    n.node LIKE 'demo.%'
+    AND NOT EXISTS (SELECT 1 FROM flow.flow_node fn WHERE fn.node = n.node);
+
+  UPDATE async.control SET
+    loop_routines = array_remove(loop_routines, 'demo.callback_pump()');
+
+  DELETE FROM demo.pending_callback;
+END;
+$$ LANGUAGE plpgsql;

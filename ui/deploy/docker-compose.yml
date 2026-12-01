@@ -35,6 +35,11 @@ services:
       PGFLOW_AUTH_PASSWORD: ${PGFLOW_AUTH_PASSWORD:-pgflow}
       PGFLOW_DEMO: ${PGFLOW_DEMO:-true}
     command: ["postgres", "-c", "max_connections=${PGFLOW_MAX_CONNECTIONS:-300}"]
+    # Docker's default /dev/shm is 64MB.  Postgres puts parallel query and
+    # other dynamic shared memory there, and with many workers busy it runs
+    # out ("could not resize shared memory segment ... No space left on
+    # device") under stress tests.
+    shm_size: ${PGFLOW_SHM_SIZE:-1g}
     ports:
       # host port 5433 to avoid clashing with a local Postgres on 5432
       - "${PGFLOW_DB_PORT:-5433}:5432"

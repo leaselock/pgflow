@@ -285,3 +285,36 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top
   main.fit .run-grid > .side { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
 }
 .tabnum { font-variant-numeric: tabular-nums; }
+
+/* flow page code viewer */
+.code-meta { font-size: 12px; margin-bottom: 6px; }
+pre.code-src { max-height: 560px; white-space: pre; word-break: normal; tab-size: 2; }
+#code-sel { max-width: 70%; }
+
+@media (min-width: 1000px) and (min-height: 560px) {
+  /* targets & pools: targets on top, pools | workers below */
+  main.fit .tp-grid {
+    display: grid; gap: 14px; height: 100%;
+    grid-template-columns: minmax(420px, 1fr) minmax(0, 2.5fr);
+    grid-template-rows: fit-content(45%) minmax(150px, 1fr);
+  }
+  main.fit .tp-grid .card { padding: 12px 14px; }
+  main.fit .tp-grid .card h2 { margin-bottom: 8px; }
+  main.fit .tp-wide { grid-column: 1 / -1; }
+}
+/* settings page */
+.settings-card { max-width: 900px; }
+.settings-card dl.kv { gap: 6px 24px; }
+
+@media (min-width: 1000px) and (min-height: 560px) {
+  /* flow page: graph over nodes / runs tabs | code down the right */
+  main.fit .flow-grid {
+    display: grid; gap: 16px; height: 100%;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
+  }
+  main.fit .flow-code { grid-column: 2; grid-row: 1 / span 2; }
+  main.fit .flow-code > .code-meta { flex: none; }
+  main.fit .flow-code pre.code-src { flex: 1; min-height: 0; max-height: none; }
+  main.fit .flow-tabs > h2 { flex: none; }
+}
