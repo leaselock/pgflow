@@ -1,2 +1,6 @@
 # local docker settings; copy ui/deploy/.env.example to start one
 ui/deploy/.env
+
+# ui/local/pgflow-local.sh state and settings
+ui/local/run/
+ui/local/local.env

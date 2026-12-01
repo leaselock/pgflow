@@ -107,12 +107,12 @@ class ApiError extends Error {
   }
 }
 
-async function request(method, path, { params, body, headers = {}, count, base: baseOverride } = {}) {
+async function request(method, path, { params, body, headers = {}, count, base: baseOverride, noAuth, quiet } = {}) {
   const base = (baseOverride || settings.api).replace(/\/$/, '');
   const qs = params ? '?' + new URLSearchParams(
     Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')).toString() : '';
   const h = { Accept: 'application/json', ...headers };
-  if (settings.token) h.Authorization = `Bearer ${settings.token}`;
+  if (settings.token && !noAuth) h.Authorization = `Bearer ${settings.token}`;
   if (body !== undefined) h['Content-Type'] = 'application/json';
   if (count) h.Prefer = `count=${count}`;
   const res = await fetch(base + path + qs, {
@@ -122,7 +122,7 @@ async function request(method, path, { params, body, headers = {}, count, base: 
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch { data = text; } }
   if (!res.ok) {
-    if (res.status === 401 && data && /JWT/i.test(data.message || '') && location.hash !== '#/settings') {
+    if (!quiet && res.status === 401 && data && /JWT/i.test(data.message || '') && location.hash !== '#/settings') {
       /* expired or invalid token: send the user to the connection page once */
       toast(`Authentication failed: ${data.message}. Paste a new token.`, true);
       location.hash = '#/settings';
@@ -203,13 +203,35 @@ function isWhoami(rows) {
 
 async function loadWho() {
   try {
-    const rows = await api.get('whoami');
+    const rows = await request('GET', '/whoami', { quiet: true });
     if (!isWhoami(rows)) throw new Error(`${settings.api} did not answer like the pgflow API`);
     state.who = rows[0];
     state.whoError = null;
   } catch (e) {
     state.who = null;
     state.whoError = e;
+    /* A saved token that's rejected (expired, or signed with another
+     * deployment's secret) is useless.  If this deployment allows access
+     * without a token, drop it and carry on anonymously; otherwise send the
+     * user to the Connection page for a new one.
+     */
+    if (e instanceof ApiError && e.status === 401 && settings.token) {
+      let anon = null;
+      try {
+        const rows = await request('GET', '/whoami', { noAuth: true, quiet: true });
+        if (isWhoami(rows) && rows[0].can_view) anon = rows[0];
+      } catch { /* no anonymous access either */ }
+      if (anon) {
+        settings.token = '';
+        state.who = anon;
+        state.whoError = null;
+        toast(`Your saved token was rejected (${e.message}), so it was dropped. Continuing without a token: ` +
+          `anonymous ${anon.can_operate ? 'operate' : 'view'}. Paste a new token on the Connection page for more.`);
+      } else if (location.hash !== '#/settings') {
+        toast(`Authentication failed: ${e.message}. Paste a new token.`, true);
+        location.hash = '#/settings';
+      }
+    }
     /* A remembered API URL (e.g. from a non-Docker setup) may no longer be
      * valid.  If the default same-origin endpoint works, switch to it.  Auth
      * failures are left alone: the URL is fine, the token is not.
@@ -767,7 +789,6 @@ function runsTable(rows) {
     { label: 'Nodes', render: r => `${r.count_finished_nodes}/${r.count_nodes}${r.count_failed_nodes ? ` <span class="err-text">(${r.count_failed_nodes} failed)</span>` : ''}` },
     { label: 'Started', render: r => timeCell(r.created) },
     { key: 'run_time', label: 'Run time' },
-    { label: 'Arguments', cls: 'trunc mono', render: r => esc(shortJson(r.arguments)) },
     { label: 'First error', cls: 'trunc', render: r => r.first_error ? `<span class="err-text" title="${esc(r.first_error)}">${esc(r.first_error.split('\n')[0])}</span>` : '' },
   ], { onRow: true, empty: 'No flow runs match.' });
 }
@@ -1165,6 +1186,7 @@ async function pageRun(id) {
     });
   };
 
+  let argsLoaded = false;
   const renderSummary = () => {
     $('#summary').innerHTML = `<h2>Run ${badge(run.status)}</h2><div class="scroll"><dl class="kv">
       <dt>Flow</dt><dd><a href="#/flows/${encodeURIComponent(run.flow)}">${esc(run.flow)}</a></dd>
@@ -1177,7 +1199,14 @@ async function pageRun(id) {
       ${run.parent_flow_id ? `<dt>Parent</dt><dd><a href="#/runs/${run.parent_flow_id}">flow #${run.parent_flow_id}</a> (task <a href="#/tasks/${run.parent_task_id}">#${run.parent_task_id}</a>)</dd>` : ''}
       ${run.first_error ? `<dt>First error</dt><dd><pre class="err-text">${esc(run.first_error)}</pre></dd>` : ''}
     </dl></div>`;
-    $('#args').textContent = json(run.arguments);
+    /* a run's arguments never change, and they can be large: fetched once,
+       on their own (flow_runs doesn't carry them) */
+    if (!argsLoaded) {
+      argsLoaded = true;
+      api.rpcGet('flow_run_arguments', { _flow_id: id })
+        .then(a => { $('#args').textContent = json(a); })
+        .catch(e => { $('#args').textContent = e.message; });
+    }
   };
 
   const loadTasks = async () => {
@@ -1386,6 +1415,9 @@ async function pageFlow(name) {
     ...code.map(c => ({
       label: `${c.role}: ${c.routine}`,
       meta: c.role === 'configuration' ? 'configures this flow (calls flow.configure_flow)'
+        : c.role === 'concurrency group' ? 'concurrency_group_routine: picks the concurrency pool for each node\'s tasks'
+        /* other entries name the nodes that call the routine */
+        : !c.nodes || !c.nodes.length ? c.role
         : `${c.role} for ${c.nodes.length > 4 ? `${c.nodes.length} nodes` : c.nodes.join(', ')}`,
       src: c.source || `-- ${c.routine} does not exist in this database`,
       c,
@@ -1489,7 +1521,7 @@ async function pageFlowEdit(name) {
   let targets = [];
   try {
     if (!isNew) cfg = await api.rpcGet('flow_config', { _flow: name });
-    targets = (await api.get('targets', { select: 'target', order: 'target' })).map(t => t.target);
+    targets = (await api.get('target_names', { select: 'target', order: 'target' })).map(t => t.target);
   } catch (e) { app().innerHTML = head('Edit flow') + errorBox(e); return; }
 
   app().innerHTML = head(isNew ? 'New flow' : `Edit ${name}`, '',
@@ -1569,7 +1601,7 @@ async function pageTasks(query) {
      are hidden unless "show internal" is ticked or that target is chosen */
   let selfTarget = null;
   try {
-    const rows = await api.get('targets', { select: 'target,is_self_target', order: 'target' });
+    const rows = await api.get('target_names', { select: 'target,is_self_target', order: 'target' });
     targets = rows.map(t => t.target);
     selfTarget = (rows.find(t => t.is_self_target) || {}).target || null;
   } catch { /* ignore */ }
@@ -1752,14 +1784,28 @@ async function pageTargets() {
   bindRefreshToggle();
   if ($('#editcfg')) $('#editcfg').onclick = () => { location.hash = '#/config'; };
 
+  /* tasks entered per target: a heavier query, refreshed once a minute */
+  let activity = {}, activityAt = 0;
+  const loadActivity = async () => {
+    if (Date.now() - activityAt < 60000) return;
+    activityAt = Date.now();
+    try {
+      activity = Object.fromEntries((await api.get('target_activity')).map(a => [a.target, a]));
+    } catch { /* keep the last counts */ }
+  };
   const load = async () => {
     try {
       const wp = { order: 'slot' };
       if (!$('#allw').checked) wp.task_id = 'not.is.null';
       const [targets, pools, workers] = await Promise.all([
         api.get('targets', { order: 'target' }), api.get('concurrency_pools', { order: 'concurrency_pool' }),
-        api.get('workers', wp),
+        api.get('workers', wp), loadActivity(),
       ]);
+      for (const t of targets) {
+        const a = activity[t.target] || {};
+        t.tasks_entered_1h = a.tasks_entered_1h ?? (activityAt ? 0 : '');
+        t.tasks_entered_24h = a.tasks_entered_24h ?? (activityAt ? 0 : '');
+      }
       keepScroll('#targets', table(targets, [
         { label: 'Target', render: r => `<b>${esc(r.target)}</b>${r.is_self_target ? ' <span class="muted">(internal)</span>' : r.is_builtin ? ' <span class="muted">(built-in)</span>' : ''}` },
         { label: 'Connection', cls: 'mono trunc', render: r => `<span title="${esc(r.connection_string)}">${esc(r.connection_string)}</span>` },
@@ -1768,8 +1814,8 @@ async function pageTargets() {
         { key: 'tasks_pending', label: 'Pending', cls: 'num' },
         { key: 'tasks_running', label: 'Running', cls: 'num' },
         { key: 'tasks_yielded', label: 'Yielded', cls: 'num' },
-        { key: 'tasks_entered_1h', label: '1h', cls: 'num' },
-        { key: 'tasks_entered_24h', label: '24h', cls: 'num' },
+        { key: 'tasks_entered_1h', label: '1h', cls: 'num', title: 'tasks entered in the last hour (refreshed each minute)' },
+        { key: 'tasks_entered_24h', label: '24h', cls: 'num', title: 'tasks entered in the last day (refreshed each minute)' },
         { label: 'Async finish', render: r => r.asynchronous_finish ? 'yes' : '' },
         { key: 'default_timeout', label: 'Timeout' },
         { key: 'flow_nodes', label: 'Flow nodes', cls: 'num' },

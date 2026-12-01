@@ -4,8 +4,18 @@
 # and PostgREST wait for it to succeed.
 #
 #   not installed yet     installs pgasync, pgflow, pgflow_api (+ demo code)
-#   already installed     only syncs the pgflow_authenticator password
+#   already installed     only syncs the console roles and the
+#                         pgflow_authenticator password
 #   --upgrade             re-runs the library scripts (they are idempotent)
+#   PGFLOW_API_ONLY=true  only (re)load pgflow_api.sql, for a database whose
+#                         libraries are deployed some other way: no library
+#                         scripts, no demo code, no SELF target, and no role
+#                         or password changes (those are a separate security
+#                         step: sql/pgflow_roles.sql)
+#
+# Roles: the full install is for self-contained sandboxes (this docker stack,
+# the private cluster of ui/local/pgflow-local.sh), so it sets up the console
+# roles itself, as its own step, with sql/pgflow_roles.sql.
 #
 # A failed install leaves nothing that blocks a retry: fix the cause and run
 # `docker compose up -d` again.  No need to delete the volume.
@@ -20,15 +30,24 @@
 set -uo pipefail
 
 DB="${PGDATABASE:-flowdb}"
+# where the SQL is: the container's mounts by default; ui/local/pgflow-local.sh
+# points these at the source tree to run the same installer outside docker
+ASYNC_SRC="${PGFLOW_ASYNC_SRC:-/pgflow/async}"
+FLOW_SRC="${PGFLOW_FLOW_SRC:-/pgflow/flow}"
+API_SRC="${PGFLOW_API_SRC:-/pgflow/api}"
+# how to retry and upgrade, for messages (the docker commands by default)
+RETRY_HINT="${PGFLOW_RETRY_HINT:-run 'docker compose up -d' again (the database volume does not need to be reset)}"
+UPGRADE_HINT="${PGFLOW_UPGRADE_HINT:-docker compose run --rm installer --upgrade}"
 DB_USER="${PGUSER:-postgres}"
 AUTH_PASSWORD="${PGFLOW_AUTH_PASSWORD:-pgflow}"
 UPGRADE=false
 [ "${1:-}" = "--upgrade" ] && UPGRADE=true
+API_ONLY="${PGFLOW_API_ONLY:-false}"
 
 say()  { echo "pgflow install: $*"; }
 fail() {
   echo "pgflow install: ERROR: $*" >&2
-  echo "pgflow install: fix the cause, then run 'docker compose up -d' again (the database volume does not need to be reset)" >&2
+  echo "pgflow install: fix the cause, then $RETRY_HINT" >&2
   exit 1
 }
 
@@ -91,16 +110,45 @@ check_dir() {  # mount  setting  host-path  file...
 }
 
 ok=true
-check_dir /pgflow/async PGFLOW_ASYNC_DIR "${PGFLOW_ASYNC_DIR_HOST:-?}" \
+if [ "$API_ONLY" != true ]; then
+check_dir "$ASYNC_SRC" PGFLOW_ASYNC_DIR "${PGFLOW_ASYNC_DIR_HOST:-?}" \
   async_upgrade.sql async.sql async_server.sql async_ui.sql || ok=false
-check_dir /pgflow/flow PGFLOW_FLOW_DIR "${PGFLOW_FLOW_DIR_HOST:-?}" \
+check_dir "$FLOW_SRC" PGFLOW_FLOW_DIR "${PGFLOW_FLOW_DIR_HOST:-?}" \
   flow_upgrade.sql flow.sql flow_server.sql flow_ui.sql || ok=false
-check_dir /pgflow/api "(none: ui/sql is part of this repository)" "../sql" \
-  pgflow_api.sql || ok=false
+fi
+check_dir "$API_SRC" "(none: ui/sql is part of this repository)" "../sql" \
+  pgflow_api.sql pgflow_roles.sql || ok=false
 $ok || fail "library source files not found (see above)"
 
 # --- 2. database -----------------------------------------------------------
 query "SELECT 1" >/dev/null || fail "cannot connect to database '$DB' on ${PGHOST:-?} as $DB_USER"
+
+if [ "$API_ONLY" = true ]; then
+  # The libraries are managed elsewhere (e.g. a deploy system): only the
+  # console API.  pgflow_api.sql checks the library versions itself and runs
+  # in one transaction, so a refusal or failure leaves nothing half done.
+  say "loading the console API only into '$DB' ($API_SRC/pgflow_api.sql)"
+  pause_orchestrator
+  # lock_timeout: replacing a view waits for queries still using it, and
+  # everything after queues behind that wait, the console included.  Give up
+  # after 10 seconds instead (the whole load rolls back) and let the caller
+  # retry once a long query has finished.
+  run -1 -o /dev/null -c "SET client_min_messages = warning" -c "SET lock_timeout = '10s'" \
+    -f "$API_SRC/pgflow_api.sql" ||
+    fail "pgflow_api.sql failed (error above); nothing was changed.  A lock timeout means a
+  long-running query was still using a console view: run it again when that has finished"
+  say "ready"
+  exit 0
+fi
+
+# --- roles (sandbox only) ---------------------------------------------------
+# A separate security step: creates missing console roles and memberships and
+# keeps pgflow_authenticator's password in sync with PGFLOW_AUTH_PASSWORD, so
+# changing it in .env takes effect on the next `up`.  pgflow_api.sql only
+# checks for the roles.
+say "console roles (sql/pgflow_roles.sql)"
+run -o /dev/null -c "SET client_min_messages = warning" -v auth_password="$AUTH_PASSWORD" \
+  -f "$API_SRC/pgflow_roles.sql" || fail "setting up the console roles failed (error above)"
 
 installed=false
 if [ "$(query "SELECT to_regnamespace('pgflow_api') IS NOT NULL AND to_regclass('async.target') IS NOT NULL")" = t ] \
@@ -109,38 +157,43 @@ if [ "$(query "SELECT to_regnamespace('pgflow_api') IS NOT NULL AND to_regclass(
 fi
 
 if $installed && ! $UPGRADE; then
-  say "already installed in '$DB' (run 'docker compose run --rm installer --upgrade' to re-apply the library scripts)"
+  say "already installed in '$DB' (run '$UPGRADE_HINT' to re-apply the library scripts)"
 else
   $installed && say "upgrading '$DB'" || say "installing into '$DB'"
   pause_orchestrator
   # If a lock cycle still forms (e.g. with maintenance), make this session the
-  # one that detects it and is cancelled, not the orchestrator.
-  export PGOPTIONS="${PGOPTIONS:-} -c deadlock_timeout=100ms"
+  # one that detects it and is cancelled, not the orchestrator: a shorter
+  # deadlock_timeout than the orchestrator's.  Only superusers (or roles
+  # granted SET on it) may change it, so try it first and go on without it
+  # otherwise (e.g. a non-superuser login on RDS).  Set per script session,
+  # not through PGOPTIONS, where a refused setting fails the connection.
+  LOCK_OPTS=""
+  if query "SET deadlock_timeout = '100ms'" > /dev/null 2>&1; then
+    LOCK_OPTS="SET deadlock_timeout = '100ms'"
+  else
+    say "  (not allowed to set deadlock_timeout as $DB_USER; loading without it)"
+  fi
   for f in \
-    /pgflow/async/async_upgrade.sql \
-    /pgflow/async/async.sql \
-    /pgflow/async/async_server.sql \
-    /pgflow/async/async_ui.sql \
-    /pgflow/flow/flow_upgrade.sql \
-    /pgflow/flow/flow.sql \
-    /pgflow/flow/flow_server.sql \
-    /pgflow/flow/flow_ui.sql \
-    /pgflow/api/pgflow_api.sql
+    "$ASYNC_SRC"/async_upgrade.sql \
+    "$ASYNC_SRC"/async.sql \
+    "$ASYNC_SRC"/async_server.sql \
+    "$ASYNC_SRC"/async_ui.sql \
+    "$FLOW_SRC"/flow_upgrade.sql \
+    "$FLOW_SRC"/flow.sql \
+    "$FLOW_SRC"/flow_server.sql \
+    "$FLOW_SRC"/flow_ui.sql \
+    "$API_SRC"/pgflow_api.sql
   do
     say "  $f"
     # query results are discarded; errors still reach the log on stderr
-    run -o /dev/null -c "SET client_min_messages = warning" -f "$f" || fail "$f failed (error above)"
+    run -o /dev/null -c "SET client_min_messages = warning" ${LOCK_OPTS:+-c "$LOCK_OPTS"} -f "$f" ||
+      fail "$f failed (error above)"
   done
 fi
 # (a paused orchestrator is resumed by the EXIT trap, after the demo code,
 # which replaces demo.callback_pump(), another loop routine)
 
 # --- 3. configuration ------------------------------------------------------
-# Kept in sync with PGFLOW_AUTH_PASSWORD on every run, so changing it in
-# .env takes effect on the next `up`.
-run -v pw="$AUTH_PASSWORD" <<'SQL' || fail "could not set the pgflow_authenticator password"
-ALTER ROLE pgflow_authenticator PASSWORD :'pw';
-SQL
 
 # The orchestrator reaches its own database through dblink, as the superuser
 # over localhost inside the db container (dblink runs in the server, so
@@ -149,7 +202,9 @@ SQL
 # targets added later from the console are left alone.
 if [ "$(query "SELECT count(*) FROM async.target WHERE target = 'SELF'")" = 0 ]; then
   say "creating the SELF target"
-  run -v cs="host=localhost user=$DB_USER password=${PGPASSWORD:-postgres} dbname=$DB" <<'SQL' || fail "async.configure() failed"
+  # the server's own port: 5432 in the container, whatever a local server uses
+  port=$(query "SHOW port")
+  run -v cs="host=localhost port=$port user=$DB_USER password=${PGPASSWORD:-postgres} dbname=$DB" <<'SQL' || fail "async.configure() failed"
 \o /dev/null
 SELECT async.configure(jsonb_build_object(
   'control', jsonb_build_object(
@@ -169,7 +224,7 @@ fi
 if [ "${PGFLOW_DEMO:-true}" = true ]; then
   if ! $installed || $UPGRADE || [ "$(query "SELECT to_regnamespace('demo') IS NULL")" = t ]; then
     say "loading demo code"
-    run -o /dev/null -f /pgflow/api/demo_flows.sql || fail "demo_flows.sql failed (error above; PGFLOW_DEMO=false skips it)"
+    run -o /dev/null -f "$API_SRC/demo_flows.sql" || fail "demo_flows.sql failed (error above; PGFLOW_DEMO=false skips it)"
   fi
 fi
 

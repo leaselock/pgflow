@@ -288,18 +288,166 @@ is open. On a large task history they can compete with the orchestrator:
 * **Docker:** `deploy/docker-compose.yml` gives the database a 1 GB `/dev/shm`
   (`PGFLOW_SHM_SIZE`). Docker's 64 MB default ran out under stress tests.
 
+## Quick start without Docker (Linux, macOS, Windows with WSL)
+
+`local/pgflow-local.sh` runs the console (PostgREST and the web console) on
+your machine, against an existing database or a private sandbox cluster, and
+optionally an orchestrator, all as background processes.
+
+You need `psql`, `python3`, `curl` and the PostgREST binary:
+
+* **macOS:** `brew install postgresql@17 postgrest`.
+* **Linux, and Windows through WSL (Ubuntu):** `sudo apt install
+  postgresql postgresql-contrib python3 curl`, then download
+  `postgrest-<version>-linux-static-x86-64.tar.xz` from the
+  [PostgREST releases](https://github.com/PostgREST/postgrest/releases) and
+  put the binary on the PATH (or point `POSTGREST_BIN` at it). Run
+  everything inside WSL; Windows browsers reach the console at
+  `http://localhost:8080`.
+
+The script works two ways, and they install very differently.
+
+**On an existing server, the console is an add-on.** pgasync and pgflow have
+their own install and deploy (for example `bin/deploy.sh` in ingestdb); the
+script never installs or upgrades them there. It only adds the console:
+PostgREST, the web console and, if it's missing, the console API
+(`sql/pgflow_api.sql`). That takes three separate steps, each done by whoever
+is responsible for it:
+
+1. **Libraries** (their own deploy): pgasync 2.x and pgflow 2.x in the
+   database. The console API checks the versions and refuses older ones.
+2. **Roles, once per server** (whoever administers roles; needs
+   `CREATEROLE`, on RDS the master user). The console's five roles
+   (`pgflow_authenticator`, `pgflow_anon`, `pgflow_viewer`, `pgflow_operator`,
+   `pgflow_admin`) and the authenticator's password are a security setup and
+   are never created or changed by a deploy:
+
+   ```sh
+   PGHOST=db.internal PGUSER=<admin> PGPASSWORD=... PGFLOW_AUTH_PASSWORD=... local/pgflow-local.sh createroles
+   # or: psql -v auth_password='...' -f sql/pgflow_roles.sql
+   ```
+
+   It creates only what's missing and sets the password only when one is
+   given (at a terminal it asks; empty leaves it as it is).
+3. **Console API** (a deploy, as the role that owns the schemas):
+
+   ```sh
+   PGHOST=db.internal PGUSER=me PGPASSWORD=... PGDATABASE=orchestrator \
+     PGFLOW_SET_ROLE=flow_owner local/pgflow-local.sh upgrade
+   ```
+
+   `upgrade` loads `pgflow_api.sql` in one transaction. It checks that the
+   roles exist and refuses (pointing at step 2) if not, and it touches no
+   role or password. `PGFLOW_SET_ROLE` runs `SET ROLE` right after
+   connecting, in every session the script opens except PostgREST's, so the
+   login (an IAM or personal one) and the role that deploys are independent,
+   and several logins can share one security context.
+
+Then run the console:
+
+```sh
+PGHOST=db.internal PGUSER=me PGPASSWORD=... PGDATABASE=orchestrator \
+  PGFLOW_AUTH_PASSWORD=... local/pgflow-local.sh console
+```
+
+`console` starts only PostgREST and the web console: nothing installed, no
+orchestrator, nothing changed in the database. PostgREST logs in as
+`pgflow_authenticator`, so `PGFLOW_AUTH_PASSWORD` is the password set in
+step 2. `start` does the same, but also loads a missing console API (step 3)
+and starts an orchestrator when none is running on the database. Starting a
+second one would be harmless at first, since the runner calls
+`async.main()` without forcing, but it retries every 5 seconds and would take
+over when the database's own orchestrator stopped; `PGFLOW_ORCHESTRATOR=no`
+rules it out. `stop` only stops an orchestrator this script started.
+
+**A private cluster is a sandbox**, like the Docker stack: the script runs
+`initdb` once in a directory you choose and starts and stops that server
+itself (port 5434, local connections only, no passwords). It installs
+everything there: libraries, roles, demo code and an orchestrator.
+
+```sh
+PGFLOW_PGDATA=$HOME/.pgflow/data local/pgflow-local.sh start
+```
+
+**First run.** With no database configured, `start` and `console` ask how to
+reach PostgreSQL: an existing server first (host, port, user, password, a
+role to `SET` after connecting, database; tested straight away), and a
+private cluster if you decline or the server can't be reached. They offer to
+save the answer to `local/local.env` (readable only by you, since it can hold
+the password). Without a terminal (scripts, CI) they don't ask and use the
+environment and `local/local.env`.
+
+Open `http://localhost:8080` and sign in with a token:
+
+```sh
+local/pgflow-local.sh token pgflow_admin
+```
+
+| Command | Does |
+|---|---|
+| `console` | PostgREST and the web console only: nothing installed, no orchestrator |
+| `start` | existing server: also load a missing console API and run an orchestrator if none is running. Private cluster: create it and install everything |
+| `stop` | stop what it started (the orchestrator's session too, and the private cluster) |
+| `restart`, `status` | |
+| `upgrade` | existing server: load or update the console API only. Private cluster: everything. Pauses the orchestrator meanwhile |
+| `createroles` | create the console's roles and set the authenticator's password: a separate security step, as a login with `CREATEROLE` (once per server) |
+| `token [role] [hours]` | print a console token signed with `PGRST_JWT_SECRET` |
+| `logs [orchestrator\|postgrest\|web\|postgres]` | follow a log |
+| `psql` | psql into the database |
+
+Settings live in `local/local.env` (see `local/local.env.example`): the
+database connection (the standard `PGHOST`, `PGPORT`, `PGUSER`,
+`PGPASSWORD`; the database is `PGFLOW_DB`, else `PGDATABASE` unless it names
+a system database like `postgres`, else `flowdb`, and `start` says which), `PGFLOW_ANON_ACCESS`, `PGRST_JWT_SECRET`, ports, and
+`PGFLOW_ASYNC_DIR` if pgasync isn't next to pgflow. Logs and pid files go in
+`local/run/`.
+
+Things to know:
+
+* **The console listens on 127.0.0.1.** Set `PGFLOW_WEB_HOST=0.0.0.0` to reach
+  it from other machines; some WSL network setups need it for Windows
+  browsers too.
+* **The web server is `local/serve.py`**, a small Python server (standard
+  library only) that serves `web/` and forwards `/api/` to PostgREST, as
+  nginx does in Docker. It's meant for one person's use; for anything more,
+  put nginx or another web server in front with `deploy/nginx.conf` as the
+  model.
+* **Stopping ends the orchestrator's session**, the same as stopping its
+  container: tasks still running are treated as failed when it starts again.
+  Use **Pause** in the console to let work drain first.
+
 ## Install against an existing database
 
 ### 1. Database
 
-Install the libraries as usual (as the owner role), then the API schema:
+Install the libraries as usual (as the owner role). Then the console, in two
+separate steps: the roles, once per server, by whoever administers roles
+(needs `CREATEROLE`), and the API schema, by the owner role:
 
 ```sh
 psql -d flowdb -f async/async_upgrade.sql -f async/async.sql -f async/async_server.sql -f async/async_ui.sql
-psql -d flowdb -f flow/flow.sql   -f flow/flow_server.sql   -f flow/flow_ui.sql
-psql -d flowdb -v ON_ERROR_STOP=1 -f sql/pgflow_api.sql
-psql -d flowdb -c "ALTER ROLE pgflow_authenticator PASSWORD '…'"
+psql -d flowdb -f flow/flow_upgrade.sql -f flow/flow.sql -f flow/flow_server.sql -f flow/flow_ui.sql
+
+psql -d flowdb -v ON_ERROR_STOP=1 -v auth_password='…' -f sql/pgflow_roles.sql   # role administrator
+psql -d flowdb -v ON_ERROR_STOP=1 -1 -f sql/pgflow_api.sql                        # owner role
 ```
+
+`pgflow_api.sql` only checks that the roles exist; it never creates or
+changes one.
+
+Loading it again replaces the views and functions in place
+(`CREATE OR REPLACE`); views are only dropped when a release changes their
+columns. Two things follow:
+
+* **Deploy as the same role every time** (the one that owns the schemas, for
+  example with `PGFLOW_SET_ROLE`). Only a view's owner can replace it, so a
+  load that ran as another role leaves views the next load can't replace
+  ("must be owner of view …"). To repair that, the role that owns them hands
+  them over: `ALTER VIEW pgflow_api.<view> OWNER TO <owner role>`.
+* **A long console query holds its view.** Replacing the view waits for it,
+  and everything after queues behind that wait. `pgflow-local.sh upgrade`
+  gives up after 10 seconds (`lock_timeout`) and rolls back; run it again
+  once the query has finished.
 
 `pgflow_api.sql` is idempotent, so re-run it after upgrading the libraries.
 It needs PostgreSQL 16+, the same as `flow_ui.sql`. The bundled Docker stack uses 19.
@@ -466,4 +614,7 @@ deploy/docker-compose.external.yml  postgrest + web against an existing database
 deploy/install.sh          installer service script (installs/upgrades the libraries)
 deploy/                    nginx.conf, postgrest.conf, .env.example
 scripts/make_token.py      JWT helper (stdlib only)
+local/pgflow-local.sh      run the stack without docker (start, stop, status, upgrade, token, ...)
+local/serve.py             static files + /api proxy for local/pgflow-local.sh (stdlib only)
+local/local.env.example    settings for local/pgflow-local.sh
 ```

@@ -24,6 +24,11 @@
  *                         push ad-hoc tasks, start / stop the orchestrator,
  *                         see connection strings unredacted
  *
+ * The roles are created by pgflow_roles.sql, a separate security step run
+ * by whoever administers roles (or by the self-contained docker stack and
+ * private cluster).  This file only checks they exist: deploying it never
+ * creates or changes a role.
+ *
  * Nothing in the async or flow schemas is granted to the web roles.  All
  * access goes through the views (which run with owner rights) and SECURITY
  * DEFINER functions in this schema.
@@ -31,57 +36,104 @@
 
 \set ON_ERROR_STOP 1
 
+/* The API is built on pgasync 2.x and pgflow 2.x (version stamps, argument
+ * schemas, synchronous_commit, ...).  Refuse cleanly on older libraries
+ * rather than failing partway through.
+ */
 DO
-$roles$
+$version_check$
 DECLARE
-  r TEXT;
+  _async TEXT;
+  _flow TEXT := '1.0';  /* 1.0 installs have no flow.control */
 BEGIN
-  FOREACH r IN ARRAY array[
-    'pgflow_anon', 'pgflow_viewer', 'pgflow_operator', 'pgflow_admin']
-  LOOP
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
-    THEN
-      EXECUTE format('CREATE ROLE %I NOLOGIN', r);
-    END IF;
-  END LOOP;
-
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgflow_authenticator')
+  IF to_regclass('async.control') IS NULL OR to_regclass('flow.flow_configuration') IS NULL
   THEN
-    /* password must be set by the installer:
-     *   ALTER ROLE pgflow_authenticator PASSWORD '...';
-     */
-    CREATE ROLE pgflow_authenticator LOGIN NOINHERIT;
+    RAISE EXCEPTION 'pgflow_api needs the pgasync and pgflow server libraries installed in this database first';
+  END IF;
+
+  SELECT version INTO _async FROM async.control;
+  IF to_regclass('flow.control') IS NOT NULL
+  THEN
+    SELECT COALESCE(version, '1.0') INTO _flow FROM flow.control;
+  END IF;
+
+  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 2
+    OR split_part(_flow, '.', 1)::INT < 2
+  THEN
+    RAISE EXCEPTION 'pgflow_api needs pgasync 2.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
+      COALESCE(_async, '1.0'), _flow;
   END IF;
 END;
-$roles$;
+$version_check$;
 
-GRANT pgflow_viewer TO pgflow_operator;
-GRANT pgflow_operator TO pgflow_admin;
-GRANT pgflow_anon, pgflow_viewer, pgflow_operator, pgflow_admin
-  TO pgflow_authenticator;
+/* The console's roles are a security setup, kept apart from deploying this
+ * file: pgflow_roles.sql creates them (run by whoever administers roles, or
+ * by the self-contained docker stack and private cluster).  Here they're
+ * only checked, so a deploy never creates or changes a role.
+ */
+DO
+$roles_check$
+DECLARE
+  _missing TEXT;
+BEGIN
+  SELECT string_agg(v.member || ' in ' || v.role, ', ') INTO _missing
+  FROM (VALUES
+    ('pgflow_viewer', 'pgflow_operator'),
+    ('pgflow_operator', 'pgflow_admin'),
+    ('pgflow_anon', 'pgflow_authenticator'),
+    ('pgflow_viewer', 'pgflow_authenticator'),
+    ('pgflow_operator', 'pgflow_authenticator'),
+    ('pgflow_admin', 'pgflow_authenticator')) v(role, member)
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_auth_members m
+    JOIN pg_roles gr ON gr.oid = m.roleid
+    JOIN pg_roles mr ON mr.oid = m.member
+    WHERE gr.rolname = v.role AND mr.rolname = v.member);
+
+  IF _missing IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'the pgflow console roles aren''t set up on this server (missing: %)', _missing
+    USING HINT = 'This is a separate security step: have whoever administers roles run ui/sql/pgflow_roles.sql (or ui/local/pgflow-local.sh createroles) once, then load this again.';
+  END IF;
+END;
+$roles_check$;
 
 CREATE SCHEMA IF NOT EXISTS pgflow_api;
 REVOKE ALL ON SCHEMA pgflow_api FROM PUBLIC;
 GRANT USAGE ON SCHEMA pgflow_api TO pgflow_anon, pgflow_viewer;
 
-/* Views are recreated from scratch on every run so their column lists can
- * change between versions (CREATE OR REPLACE VIEW can only append columns).
- * Grants are re-applied at the end of this script.
+/* Views are replaced in place (CREATE OR REPLACE), never dropped and
+ * recreated as a matter of course: that takes an exclusive lock on every
+ * view, so a deploy waits on every console query and the console waits on
+ * the deploy.  CREATE OR REPLACE VIEW can only add columns at the end, so a
+ * change that removes, renames or retypes a view's columns drops that one
+ * view here, and only while the old shape is still there.  (CASCADE takes
+ * views built on it along; they're recreated further down.)
  */
 DO
-$drop$
-DECLARE
-  v TEXT;
+$view_changes$
 BEGIN
-  FOR v IN
-    SELECT format('%I.%I', schemaname, viewname)
-    FROM pg_views
-    WHERE schemaname = 'pgflow_api'
-  LOOP
-    EXECUTE 'DROP VIEW IF EXISTS ' || v || ' CASCADE';
-  END LOOP;
+  /* flow arguments are no longer returned for every run: see
+   * flow_run_arguments() */
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'pgflow_api' AND table_name = 'flow_runs'
+      AND column_name = 'arguments')
+  THEN
+    DROP VIEW pgflow_api.flow_runs CASCADE;
+  END IF;
+
+  /* tasks entered per target moved to target_activity */
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'pgflow_api' AND table_name = 'targets'
+      AND column_name = 'tasks_entered_24h')
+  THEN
+    DROP VIEW pgflow_api.targets CASCADE;
+  END IF;
 END;
-$drop$;
+$view_changes$;
 
 /* functions are executable by PUBLIC by default; undo that for this schema */
 ALTER DEFAULT PRIVILEGES IN SCHEMA pgflow_api
@@ -226,9 +278,19 @@ CREATE TABLE IF NOT EXISTS pgflow_stats.pending
   task_id BIGINT PRIMARY KEY
 );
 
-/* start from the oldest task still in history: the first runs backfill it */
+/* Where counting starts on a new install: the most recent tasks (up to 100k
+ * task ids back from the sequence), not the whole history.  The charts only
+ * cover the last hour, and min(task_id) over a long, regularly purged history
+ * can be very slow (it steps over the deleted low end of the index).  The
+ * lookup is bounded to the top of the index, and skipped entirely once the
+ * rollup has a starting point.
+ */
 INSERT INTO pgflow_stats.rollup_state(hi)
-SELECT COALESCE(min(task_id), 1) FROM async.task
+SELECT COALESCE(
+  (SELECT min(task_id) FROM async.task WHERE task_id >= GREATEST(1, q.last_value - 100000)),
+  q.last_value + CASE WHEN q.is_called THEN 1 ELSE 0 END)   /* no tasks yet */
+FROM async.task_task_id_seq q
+WHERE NOT EXISTS (SELECT 1 FROM pgflow_stats.rollup_state)
 ON CONFLICT DO NOTHING;
 
 /* add finished tasks (processed, failed) to the per minute counts */
@@ -306,9 +368,17 @@ BEGIN
     WHERE taken_at < (
       SELECT max(taken_at) FROM pgflow_stats.rollup_sample WHERE seq_value = _safe);
 
+    /* Never work through more history than the counts need: the charts
+     * show the last hour and task_minute keeps a week, but only counts what
+     * the rollup saw.  If it fell far behind (the orchestrator was paused or
+     * stopped, or this was installed on a busy database), jump to the tasks
+     * of the last day instead of reading everything in between.
+     */
+    _start := GREATEST(s.hi, pgflow_api.first_task_since(now() - '1 day'::INTERVAL));
+
     /* skip gaps left by deleted history */
-    SELECT GREATEST(s.hi, COALESCE(min(task_id), s.hi)) INTO _start
-    FROM async.task WHERE task_id >= s.hi;
+    SELECT GREATEST(_start, COALESCE(min(task_id), _start)) INTO _start
+    FROM async.task WHERE task_id >= _start;
 
     _new_hi := LEAST(_safe + 1, _start + _chunk);
 
@@ -398,7 +468,15 @@ CREATE OR REPLACE FUNCTION pgflow_stats.minute_counts(_since TIMESTAMPTZ)
   RETURNS TABLE (minute TIMESTAMPTZ, finished BIGINT, failed BIGINT) AS
 $$
 DECLARE
-  _hi BIGINT := COALESCE((SELECT hi FROM pgflow_stats.rollup_state), 0);
+  /* the live tail starts where the rollup stopped, but never more than an
+   * hour before _since: a rollup that fell behind (orchestrator paused or
+   * stopped) must not turn every dashboard request into a read of the whole
+   * history.  Tasks entered earlier and finished since then are counted
+   * once the rollup reaches them.
+   */
+  _hi BIGINT := GREATEST(
+    COALESCE((SELECT hi FROM pgflow_stats.rollup_state), 0),
+    pgflow_api.first_task_since(_since - '1 hour'::INTERVAL));
 BEGIN
   RETURN QUERY EXECUTE format($q$
     SELECT x.minute, sum(x.finished)::BIGINT, sum(x.failed)::BIGINT
@@ -562,6 +640,146 @@ CREATE OR REPLACE VIEW pgflow_api.control AS
     synchronous_commit
   FROM async.control;
 
+/* The first task_id entered at or after _since (or the next id to be used,
+ * if none).  task_id rises with time, so this searches the task_id index:
+ * stepping back from the newest id in growing strides until it passes
+ * _since, then bisecting.  It only reads recent ids, never the low end of a
+ * long, regularly purged history, and takes a few dozen index lookups where
+ * filtering on "entered" (which has no index) would read every task.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.first_task_since(_since TIMESTAMPTZ)
+  RETURNS BIGINT AS
+$$
+DECLARE
+  _top BIGINT;
+  _hi BIGINT;     /* known: the first task at or above it is >= _since */
+  _lo BIGINT;     /* known: tasks at or below it are < _since */
+  _stride BIGINT := 1;
+  _mid BIGINT;
+  _entered TIMESTAMPTZ;
+
+  /* the first task at or after _id, and when it was entered */
+  _probe_id BIGINT;
+BEGIN
+  SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END INTO _top
+  FROM async.task_task_id_seq;
+
+  _hi := _top + 1;
+  LOOP
+    _mid := _hi - _stride;
+    IF _mid < 1
+    THEN
+      _lo := 0;
+      EXIT;
+    END IF;
+
+    SELECT task_id, entered INTO _probe_id, _entered
+    FROM async.task WHERE task_id >= _mid ORDER BY task_id LIMIT 1;
+
+    IF _probe_id IS NULL OR _entered >= _since
+    THEN
+      _hi := _mid;
+      _stride := _stride * 2;
+    ELSE
+      _lo := _probe_id;
+      EXIT;
+    END IF;
+  END LOOP;
+
+  WHILE _hi - _lo > 1
+  LOOP
+    _mid := _lo + (_hi - _lo) / 2;
+    SELECT task_id, entered INTO _probe_id, _entered
+    FROM async.task WHERE task_id >= _mid AND task_id < _hi ORDER BY task_id LIMIT 1;
+
+    IF _probe_id IS NULL OR _entered >= _since
+    THEN
+      _hi := _mid;
+    ELSE
+      _lo := _probe_id;
+    END IF;
+  END LOOP;
+
+  RETURN _hi;
+END;
+$$ LANGUAGE PLPGSQL STABLE SECURITY DEFINER;
+
+/* The first flow_id created at or after _since (or one past the newest run,
+ * if none).  flow_id rises with created, which has no index; same search as
+ * first_task_since(), on the flow.flow primary key.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.first_flow_since(_since TIMESTAMPTZ)
+  RETURNS BIGINT AS
+$$
+DECLARE
+  _top BIGINT := (SELECT max(flow_id) FROM flow.flow);
+  _hi BIGINT;
+  _lo BIGINT;
+  _stride BIGINT := 1;
+  _mid BIGINT;
+  _created TIMESTAMPTZ;
+  _probe_id BIGINT;
+BEGIN
+  IF _top IS NULL
+  THEN
+    RETURN 1;
+  END IF;
+
+  _hi := _top + 1;
+  LOOP
+    _mid := _hi - _stride;
+    IF _mid < 1
+    THEN
+      _lo := 0;
+      EXIT;
+    END IF;
+
+    SELECT flow_id, created INTO _probe_id, _created
+    FROM flow.flow WHERE flow_id >= _mid ORDER BY flow_id LIMIT 1;
+
+    IF _probe_id IS NULL OR _created >= _since
+    THEN
+      _hi := _mid;
+      _stride := _stride * 2;
+    ELSE
+      _lo := _probe_id;
+      EXIT;
+    END IF;
+  END LOOP;
+
+  WHILE _hi - _lo > 1
+  LOOP
+    _mid := _lo + (_hi - _lo) / 2;
+    SELECT flow_id, created INTO _probe_id, _created
+    FROM flow.flow WHERE flow_id >= _mid AND flow_id < _hi ORDER BY flow_id LIMIT 1;
+
+    IF _probe_id IS NULL OR _created >= _since
+    THEN
+      _hi := _mid;
+    ELSE
+      _lo := _probe_id;
+    END IF;
+  END LOOP;
+
+  RETURN _hi;
+END;
+$$ LANGUAGE PLPGSQL STABLE SECURITY DEFINER;
+
+/* the target list without statistics: for menus and filters */
+CREATE OR REPLACE VIEW pgflow_api.target_names AS
+  SELECT
+    t.target,
+    t.target = c.self_target AS is_self_target,
+    t.target IN (c.self_target, 'SELF') AS is_builtin
+  FROM async.target t
+  CROSS JOIN async.control c;
+
+/* Targets, with their unfinished tasks (from task_running: cheap enough for
+ * a 5 second refresh).  Tasks entered recently are in target_activity, which
+ * costs more and is meant to be read less often.  Neither uses
+ * async.v_target_status, which reads a day of async.task through "entered"
+ * (no index): on a long history that's a scan of every task.
+ */
 CREATE OR REPLACE VIEW pgflow_api.targets AS
   SELECT
     t.target,
@@ -576,16 +794,37 @@ CREATE OR REPLACE VIEW pgflow_api.targets AS
      */
     t.target IN (c.self_target, 'SELF') AS is_builtin,
     t.active_workers,
-    COALESCE(s.tasks_entered_24h, 0) AS tasks_entered_24h,
-    COALESCE(s.tasks_entered_1h, 0) AS tasks_entered_1h,
-    COALESCE(s.tasks_entered_1m, 0) AS tasks_entered_1m,
-    COALESCE(s.tasks_pending, 0) AS tasks_pending,
-    COALESCE(s.tasks_running, 0) AS tasks_running,
-    COALESCE(s.tasks_yielded, 0) AS tasks_yielded,
+    COALESCE(r.tasks_pending, 0) AS tasks_pending,
+    COALESCE(r.tasks_running, 0) AS tasks_running,
+    COALESCE(r.tasks_yielded, 0) AS tasks_yielded,
     (SELECT count(*) FROM flow.node n WHERE n.target = t.target) AS flow_nodes
   FROM async.v_target t
   CROSS JOIN async.control c
-  LEFT JOIN async.v_target_status s USING (target);
+  LEFT JOIN
+  (
+    SELECT
+      target,
+      count(*) FILTER (WHERE consumed IS NULL) AS tasks_pending,
+      count(*) FILTER (WHERE yielded IS NULL) AS tasks_running,
+      count(*) FILTER (WHERE yielded IS NOT NULL) AS tasks_yielded
+    FROM async.task_running
+    GROUP BY target
+  ) r USING (target);
+
+/* Tasks entered per target in the last day, hour and minute: reads the last
+ * day's tasks through the task_id range from first_task_since() (on a busy
+ * database, hundreds of thousands of rows, so a second or more).  The
+ * console reads it once a minute.
+ */
+CREATE OR REPLACE VIEW pgflow_api.target_activity AS
+  SELECT
+    target,
+    count(*) AS tasks_entered_24h,
+    count(*) FILTER (WHERE entered >= now() - '1 hour'::INTERVAL) AS tasks_entered_1h,
+    count(*) FILTER (WHERE entered >= now() - '1 minute'::INTERVAL) AS tasks_entered_1m
+  FROM async.task
+  WHERE task_id >= pgflow_api.first_task_since(now() - '1 day'::INTERVAL)
+  GROUP BY target;
 
 CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
   SELECT
@@ -664,31 +903,51 @@ CREATE OR REPLACE VIEW pgflow_api.server_log AS
   SELECT server_log AS id, happened, level, message
   FROM async.server_log;
 
+/* Flow runs, read straight from flow.flow.  Runs whose counts are stored
+ * (count_nodes, set when a run finishes) use them as they are; the others
+ * (still running) get them from flow.v_flow_status_internal, one run at a
+ * time.  Same columns and meaning as flow.v_flow_status, but a LIMIT or a
+ * flow_id filter reaches flow.flow: v_flow_status is a UNION ALL, which a
+ * join or LIMIT can't get into, so even "the last 10 runs" computed the
+ * status of every run in the history.  No arguments: they can be large and
+ * no list shows them (see flow_run_arguments()).
+ */
 CREATE OR REPLACE VIEW pgflow_api.flow_runs AS
   SELECT
-    s.flow_id,
-    s.flow,
+    f.flow_id,
+    f.flow,
     CASE
       WHEN f.processed IS NULL THEN 'Running'
-      WHEN s.count_failed_nodes > 0 THEN 'Failed'
-      WHEN s.count_finished_nodes >= s.count_nodes THEN 'Finished'
+      WHEN COALESCE(f.count_failed_nodes, (x.i->>'count_failed_nodes')::BIGINT) > 0 THEN 'Failed'
+      WHEN COALESCE(f.count_finished_nodes, (x.i->>'count_finished_nodes')::BIGINT)
+        >= COALESCE(f.count_nodes, (x.i->>'count_nodes')::BIGINT) THEN 'Finished'
       ELSE 'Cancelled'
     END AS status,
-    s.complete = 'Yes' AS complete,
+    f.processed IS NOT NULL AS complete,
     f.created,
     f.processed,
-    s.run_time,
-    s.count_nodes,
-    s.count_finished_nodes,
-    s.count_failed_nodes,
-    s.arguments,
-    s.first_error,
+    async.interval_pretty(COALESCE(f.processed, now()) - f.created) AS run_time,
+    COALESCE(f.count_nodes, (x.i->>'count_nodes')::BIGINT)::BIGINT AS count_nodes,
+    COALESCE(f.count_finished_nodes, (x.i->>'count_finished_nodes')::BIGINT)::BIGINT AS count_finished_nodes,
+    COALESCE(f.count_failed_nodes, (x.i->>'count_failed_nodes')::BIGINT)::BIGINT AS count_failed_nodes,
+    CASE WHEN f.count_nodes IS NOT NULL THEN f.first_error ELSE x.i->>'first_error' END AS first_error,
     f.parent_flow_id,
     f.parent_task_id,
     f.only_these_nodes,
     f.force_priority
-  FROM flow.v_flow_status s
-  JOIN flow.flow f USING (flow_id);
+  FROM flow.flow f
+  /* a scalar subquery, not a LATERAL join: the planner turns that into a
+   * plain join and aggregates every run before filtering.  This runs once
+   * per row returned, and only for runs whose counts aren't stored.
+   */
+  CROSS JOIN LATERAL
+  (
+    SELECT CASE WHEN f.count_nodes IS NULL THEN (
+      SELECT to_jsonb(i) - 'arguments'
+      FROM flow.v_flow_status_internal i
+      WHERE i.flow_id = f.flow_id)
+    END AS i
+  ) x;
 
 CREATE OR REPLACE VIEW pgflow_api.flow_run_nodes AS
   SELECT
@@ -776,14 +1035,25 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
   SELECT
     (SELECT count(*) FROM flow.flow WHERE processed IS NULL)
       AS flows_running,
-    (SELECT count(*) FROM flow.flow WHERE created > now() - '24 hours'::INTERVAL)
-      AS flows_started_24h,
+    /* created and processed have no index: read only recent runs, found
+     * through flow_id (first_flow_since), instead of the whole history */
+    (
+      SELECT count(*) FROM flow.flow
+      WHERE
+        flow_id >= pgflow_api.first_flow_since(now() - '24 hours'::INTERVAL)
+        AND created > now() - '24 hours'::INTERVAL
+    ) AS flows_started_24h,
+    /* flow_runs' status 'Failed': finished, with a failed node.  Runs
+     * started in the last 7 days: one that ran longer than that and failed
+     * in the last day isn't counted.
+     */
     (
       SELECT count(*)
-      FROM pgflow_api.flow_runs
+      FROM flow.flow
       WHERE
-        processed > now() - '24 hours'::INTERVAL
-        AND status = 'Failed'
+        flow_id >= pgflow_api.first_flow_since(now() - '7 days'::INTERVAL)
+        AND processed > now() - '24 hours'::INTERVAL
+        AND count_failed_nodes > 0
     ) AS flows_failed_24h,
     (SELECT count(*) FROM flow.flow_configuration) AS flow_configs,
     (SELECT count(*) FROM async.target) AS targets,
@@ -834,6 +1104,15 @@ CREATE OR REPLACE FUNCTION pgflow_api.flow_graphviz(_flow_id BIGINT)
   RETURNS TEXT AS
 $$
   SELECT flow.graphviz(_flow_id);
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
+
+/* one run's arguments (not part of flow_runs: they can be large, and the
+ * run lists don't show them)
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.flow_run_arguments(_flow_id BIGINT)
+  RETURNS JSONB AS
+$$
+  SELECT arguments FROM flow.flow WHERE flow_id = _flow_id;
 $$ LANGUAGE SQL STABLE SECURITY DEFINER;
 
 /* flow configuration in the exact shape accepted by configure_flow() */
@@ -1586,6 +1865,9 @@ GRANT EXECUTE ON FUNCTION
 TO pgflow_anon, pgflow_viewer;
 
 GRANT EXECUTE ON FUNCTION
+  pgflow_api.first_task_since(TIMESTAMPTZ),
+  pgflow_api.first_flow_since(TIMESTAMPTZ),
+  pgflow_api.flow_run_arguments(BIGINT),
   pgflow_api.server_info_internal(),
   pgflow_api.flow_graphviz(BIGINT),
   pgflow_api.flow_config(TEXT),
