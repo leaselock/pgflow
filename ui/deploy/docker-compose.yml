@@ -118,7 +118,12 @@ services:
     environment:
       <<: *db-client-env
       PGAPPNAME: pgflow_orchestrator
-      PGOPTIONS: "-c client_min_messages=warning"
+      # synchronous_commit=off: every orchestrator cycle that changes anything
+      # commits, and waiting for the WAL flush on each one caps the cycle rate.
+      # A crash can lose the last fraction of a second of orchestrator state;
+      # the crash also drops every worker connection, and startup cleanup
+      # (async.main / flow.async_startup) reconciles running tasks and flows.
+      PGOPTIONS: "-c client_min_messages=warning -c synchronous_commit=off"
     entrypoint:
       - /bin/sh
       - -c

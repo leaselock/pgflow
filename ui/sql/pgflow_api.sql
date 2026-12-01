@@ -233,11 +233,26 @@ DECLARE
   _new_hi BIGINT;
   _rows JSONB;
 BEGIN
-  SELECT * INTO s FROM pgflow_stats.rollup_state FOR UPDATE SKIP LOCKED;
-
   /* every 5 seconds; every second while catching up.  50000 ids a second
    * still outpaces the orchestrator.
+   *
+   * This runs on every orchestrator cycle, so decide with a plain read first:
+   * taking the row lock assigns a transaction id and writes WAL, which made
+   * every cycle a write transaction (and, with synchronous_commit on, a WAL
+   * flush) even when there was nothing to do.  Re-check under the lock in
+   * case another session ran in between.
    */
+  SELECT * INTO s FROM pgflow_stats.rollup_state;
+
+  IF NOT FOUND
+    OR (NOT _force AND s.last_run > clock_timestamp()
+      - CASE WHEN s.behind THEN '1 second' ELSE '5 seconds' END::INTERVAL)
+  THEN
+    RETURN;
+  END IF;
+
+  SELECT * INTO s FROM pgflow_stats.rollup_state FOR UPDATE SKIP LOCKED;
+
   IF NOT FOUND
     OR (NOT _force AND s.last_run > clock_timestamp()
       - CASE WHEN s.behind THEN '1 second' ELSE '5 seconds' END::INTERVAL)
