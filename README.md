@@ -370,9 +370,33 @@ flow.configure_flow(_flow_name TEXT, _configuration JSONB, _append BOOL DEFAULT 
 | `track_yielded` | `steps` | which yielded (waiting) tasks keep their concurrency slot: `node`, `steps`, `all`, `none`, or `target` (use the target's setting) |
 
 `concurrency_group_routine` (flow level) names a function
-`(flow_id BIGINT, node TEXT) RETURNS TEXT` that returns an async concurrency
-pool for each node's tasks. Use it, for example, to throttle per customer
-across flows.
+`(flow_id BIGINT, node TEXT) RETURNS TEXT` that picks the async concurrency
+pool for a node's tasks (node and steps) when they're pushed. Returning NULL
+leaves the tasks in the target's own pool. Because the pool is chosen per
+run and per node, it can throttle work by something only known at run time,
+across every run of every flow that uses the routine. For example, to allow
+only a few concurrent calls per external API account, whichever flow or run
+makes them:
+
+```sql
+CREATE FUNCTION api_account_pool(_flow_id BIGINT, _node TEXT) RETURNS TEXT AS
+$$
+  SELECT format('%s.%s', arguments->>'property_id', arguments->>'company_id')
+  FROM flow.flow
+  WHERE
+    flow_id = _flow_id
+    AND _node LIKE '%.fetch_%';     -- only the API-calling nodes
+$$ LANGUAGE SQL;
+
+SELECT flow.configure_flow('ingest_property', '{
+  "concurrency_group_routine": "api_account_pool",
+  "nodes": [ ... ]
+}');
+```
+
+A pool that isn't defined in async's `concurrency_pools` configuration gets
+`async.control.default_concurrency_pool_workers` slots (4 by default); define
+it there to size it explicitly.
 
 ### Things to know
 
@@ -532,8 +556,6 @@ arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) des
   very dense DAGs configure slowly. The patches remove the worst case.
 * **Mutexes (`flow.mutex`) and `_add_parents` / `_add_children` aren't
   implemented.**
-* **The `track_yielded` and `concurrency_group_routine` options** have little
-  test coverage.
 * **Unpatched issues** are listed in [PATCHES.md](../patches/PATCHES.md#not-patched-design-decisions-to-make).
 
 ## FAQ

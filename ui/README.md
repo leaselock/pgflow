@@ -103,7 +103,7 @@ is named `demo.<name>`, and each flow is configured by its own procedure,
 `demo.configure_<name>()`. A flow's page shows that configuration procedure
 and the source of every node and step routine (**Code** panel).
 
-Installing merges four targets into the async configuration, keeping the
+Installing merges the demo targets into the async configuration, keeping the
 existing ones:
 
 | Target | Purpose |
@@ -112,6 +112,8 @@ existing ones:
 | `DEMO_WIDE` | 32 concurrent slots, for throughput tests |
 | `DEMO_NARROW` | 2 slots, to show pool contention |
 | `DEMO_ASYNC` | asynchronous finish: tasks yield until a callback or child flow finishes them |
+| `DEMO_QUEUE_ACK` | queue mode, fetch and acknowledge: tasks without a query, claimed with `async.get_tasks_wait()` and finished with `async.finish()` (2,000 slots, 5 minute timeout) |
+| `DEMO_QUEUE_FETCH` | queue mode, fetch and forget: claiming finishes the task (2,000 slots) |
 
 It also registers a simulated callback service, `demo.callback_pump()`, as an
 async `LOOP` routine. It finishes yielded `DEMO_ASYNC` tasks when they're due,
@@ -123,38 +125,60 @@ The demo targets, routines and tables stay, so the flows can be reinstalled at
 any time.
 
 Run any demo from the UI (**Flows → Run**) with `{}` for defaults, or with the
-arguments below. `SELECT * FROM demo.catalog` lists them all, with example and
-failure-inducing arguments.
+arguments below. `SELECT * FROM demo.catalog` lists them, with example and
+failure-inducing arguments. (`demo.stress_subflow_child` and
+`demo.tenant_sync` are child flows, started by `demo.stress_subflows` and
+`demo.tenant_fanout`.)
 
-| Flow | What it exercises | Arguments (defaults) |
+**Basics and orchestration patterns** (real SQL on the synthetic warehouse in
+`demo_wh`):
+
+| Flow | What it shows | Arguments (defaults) |
+|---|---|---|
+| `demo.pipeline` | the original small example: extract → 6 parallel transform steps → load → report | `fail_part` |
+| `demo.etl_nightly` | generate source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows`, `step_sleep_ms` 0 |
+| `demo.matview_refresh` | dependent materialized views refreshed in order, independent ones in parallel, then a snapshot | `sleep_ms` 0 |
+| `demo.partition_maintenance` | create daily partitions ahead, ingest, drop past retention, analyze | `days_ahead` 7, `retain_days` 14, `history_days` 21, `rows` 5000 |
+| `demo.backfill_chunked` | backfill a new column in key-range chunks, verify, enforce NOT NULL | `rows` 200000, `chunk` 10000, `sleep_ms` 0 |
+| `demo.tenant_fanout` | one child flow per tenant (extract → transform → load), then a summary | `tenants` 12, `fail_tenant`, `sleep_ms` 300 |
+| `demo.wait_for_upstream` | a sensor that defers (not blocks) until another system's export is ready | `export_delay_s` 8, `poll_s` 2, `max_attempts` 15, `never_export` |
+| `demo.timeout_and_cleanup` | a job exceeds its timeout; a `continue_on_failure` cleanup still runs, publish is skipped | `job_s` 30 |
+| `demo.best_effort_fanout` | partial success with `all_steps_must_complete: false`, then a report of what to retry | `partners` 40, `fail_pct` 15, `latency_ms` 150 |
+
+**Stress tests, async** (the four ways async runs tasks; see the pgasync
+README's "Four ways to run a task"):
+
+| Flow | What it measures | Arguments (defaults) |
+|---|---|---|
+| `demo.stress_async_select` | async's per-task overhead with no work: N literal `SELECT 0` tasks pushed with `async.push_tasks`, drained, verified | `tasks` 100000, `target` `DEMO_WIDE` |
+| `demo.stress_async_insert` | the same with a single-row `INSERT` per task (into `demo_wh.async_insert_test`), every row verified | `rows` 100000, `target` |
+| `demo.stress_async_raw` | N raw tasks (`SELECT 0` or `pg_sleep`), then a sensor waits for them | `tasks` 2000, `sleep_ms` 0, `target`, `priority` |
+| `demo.stress_async_callbacks` | N steps on an asynchronous-finish target, finished by simulated callbacks 0..max_delay later | `steps` 300, `max_delay_ms` 3000, `fail_pct` 5 |
+| `demo.stress_pool_contention` | a 32 slot and a 2 slot target side by side | `wide_steps` 400, `narrow_steps` 40, `wide_sleep_ms` 20, `narrow_sleep_ms` 200 |
+| `demo.stress_queue` | queue mode: N tasks without a query claimed by consumer steps with `CALL async.get_tasks_wait()`, acknowledged (`mode` `ack`) or fetch and forget (`fetch`); verifies exactly once delivery and that the pool tracker returns to zero | `tasks` 100000, `consumers` 4, `batch` 500, `mode` ack |
+
+**Stress tests, flow:**
+
+| Flow | What it measures | Arguments (defaults) |
 |---|---|---|
 | `demo.stress_step_fanout` | one node pushing N dynamic steps | `steps` 500, `sleep_ms` 0, `fail_pct` 0 |
-| `demo.stress_dag_wide` | 122 node layered DAG, many ready nodes at once | `sleep_ms`, `fail_pct` |
-| `demo.stress_dag_deep` | 60 node chain: per-hop scheduling latency | `sleep_ms` |
-| `demo.stress_subflows` | N child flows via `steps_to_flow` | `children` 50 |
-| `demo.stress_async_raw` | N raw async tasks (`SELECT 0` / `pg_sleep`), bypassing flow | `tasks` 2000, `sleep_ms` 0, `target` |
-| `demo.stress_pool_contention` | 32-slot and 2-slot targets side by side | `wide_steps` 400, `narrow_steps` 40, `*_sleep_ms` |
-| `demo.stress_async_callbacks` | N yielded tasks finished by callbacks | `steps` 300, `max_delay_ms` 3000, `fail_pct` 5 |
-| `demo.stress_async_insert` | async per-task overhead: N tiny single-row `INSERT` tasks (into `demo_wh.async_insert_test`) pushed straight onto the queue with `async.push_tasks`, drained, then verified | `rows` 100000, `target` |
-| `demo.stress_step_tree` | N dynamic steps spread over a 100 node tree, 10 levels deep | `steps` 100000, `sleep_ms`, `fail_pct` |
-| `demo.stress_async_select` | async per-task overhead with no work: N literal `SELECT 0` tasks pushed with `async.push_tasks`, drained, then verified | `tasks` 100000, `target` |
-| `demo.stress_step_tree_select` | flow per-step overhead: `demo.stress_step_tree` with every step calling `demo.noop` (`PERFORM 0`) | `steps` 100000 |
-| `demo.stress_queue` | queue mode: N tasks without a query claimed by consumer steps with `CALL async.get_tasks_wait()`, acknowledged (`mode` `ack`, target `DEMO_QUEUE_ACK`) or fetch and forget (`fetch`, `DEMO_QUEUE_FETCH`); verifies exactly once delivery and that the pool tracker returns to zero | `tasks` 100000, `consumers` 4, `batch` 500, `mode` ack |
-| `demo.etl_nightly` | source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows` |
-| `demo.matview_refresh` | dependent materialized views refreshed in order | `sleep_ms` |
-| `demo.partition_maintenance` | create daily partitions ahead, ingest, drop past retention | `days_ahead` 7, `retain_days` 14, `history_days` 21 |
-| `demo.backfill_chunked` | chunked column backfill, verify, enforce NOT NULL | `rows` 200000, `chunk` 10000 |
-| `demo.tenant_fanout` | one child flow per tenant, then a summary | `tenants` 12, `fail_tenant` |
-| `demo.wait_for_upstream` | sensor that defers (not blocks) until another system is ready | `export_delay_s` 8, `poll_s` 2, `max_attempts` 15, `never_export` |
-| `demo.timeout_and_cleanup` | node timeout with a `continue_on_failure` cleanup | `job_s` 30 |
-| `demo.best_effort_fanout` | partial success with `all_steps_must_complete: false` | `partners` 40, `fail_pct` 15 |
-| `demo.pipeline` | the original small example | `fail_part` |
-| `demo.cleanup` | removes the data the demos leave behind: truncates the `demo_wh` tables, drops `demo_wh.event` / `demo_wh.account`, empties the materialized views and sensor/callback state, and deletes finished async-only stress batch tasks. Refuses while another demo flow runs. Flow configurations and run history stay | `results` (false): also clear `demo.stress_results` |
+| `demo.stress_step_tree` | N dynamic steps spread over a 100 node tree, 10 levels deep | `steps` 100000, `sleep_ms` 0, `fail_pct` 0 |
+| `demo.stress_step_tree_select` | flow's per-step overhead: the same tree, every step `demo.noop` (`PERFORM 0`) | `steps` 100000 |
+| `demo.stress_subflows` | N child flows via `steps_to_flow`, each a 3 node chain | `children` 50, `sleep_ms` 0 |
+| `demo.stress_dag_wide` | per-hop scheduling with many ready nodes: a 122 node layered DAG | `sleep_ms` 0, `fail_pct` 0 |
+| `demo.stress_dag_deep` | per-hop scheduling latency: a 60 node chain | `sleep_ms` 0 |
+
+**Maintenance:**
+
+| Flow | What it does | Arguments (defaults) |
+|---|---|---|
+| `demo.cleanup` | removes the data the demos leave behind: truncates the `demo_wh` tables, drops `demo_wh.event` / `demo_wh.account`, empties the materialized views, sensor / callback state and the queue log, and deletes finished async-only stress batch tasks. Refuses while another demo flow runs. Flow configurations and run history stay | `results` false: also clear `demo.stress_results` |
 
 Other useful pieces:
 
 * **`demo.work`** is the generic "select 0 / pg_sleep" routine (`sleep_ms`,
   `jitter`, `fail_pct`); use it as `routine` in your own test flows.
+  **`demo.noop`** does nothing (`PERFORM 0`).
 * **`demo.dag_config(prefix, layers, width, extra_parent_pct)`** generates
   layered DAG configurations, for example
   `SELECT flow.configure_flow('big_dag', demo.dag_config('bd', 20, 10, 50))`.
@@ -164,37 +188,35 @@ Other useful pieces:
 * **`SELECT demo.launch('demo.stress_dag_wide', 10)`** starts 10 concurrent runs.
 * **Stress results:** each stress flow ends with a report node that writes to
   `demo.stress_results` and to the server log: tasks, failures, wall time,
-  tasks/s, queue latency (avg and p95) and run time.
+  tasks/s, queue latency (avg and p95) and run time. The async stress demos
+  also record the push rate (`demo.push_rate()`), separately from the
+  processing rate.
 
-100,000 task runs, 2026-11-30, PostgreSQL 19 in Docker Desktop on an Apple
-M3 laptop (8 CPUs, 8 GB), one flow at a time, nothing polling the database.
-Method, caveats and a comparison with other queues are in the pgasync
-README's Performance section.
+### Stress test results
 
-| Flow | Result |
-|---|---|
-| `demo.stress_async_select` | 7,500–10,400 tasks/s processed once plans are realigned, about 7,000 average with `light_maintenance_sleep` at 5 seconds and no manual `ANALYZE` (per-second peaks to 12,800); pushed at 90,000–103,000 tasks/s |
-| `demo.stress_async_insert` | about 10% below `stress_async_select` measured back to back |
-| `demo.stress_step_tree_select` | about 56% of the async rate measured back to back: flow's per-step overhead |
-| `demo.stress_queue` | `ack` mode about 5,900 tasks/s, `fetch` mode about 3,700 tasks/s with 4 consumers; every task delivered exactly once, pool tracker back to zero |
+100,000 tasks per run (two runs each), 2026-11-30, PostgreSQL 19 in Docker
+Desktop on an Apple M3 laptop (8 CPUs, 8 GB), one flow at a time. Steady is
+the median per-second finish rate; aggregate (tasks ÷ wall time) also counts
+the first seconds of each burst, while plans catch up (see the pgasync
+README's "Query plans after a burst"). Method and a comparison with other
+queues are in the pgasync README's Performance section.
 
-Both async stress demos record the push rate next to the processing rate in
-their `demo.stress_results` notes (`demo.push_rate()`).
+| Flow | Arguments | Steady tasks/s | Peak second | Aggregate tasks/s | Wall time |
+|---|---|---|---|---|---|
+| `demo.stress_async_select` | `tasks` 100000 | 9,200–9,800 | 10,100–11,000 | 7,400–8,800 | 11–14 s |
+| `demo.stress_async_raw` | `tasks` 100000 | 8,800–9,800 | 10,600–10,800 | 6,500–6,600 | 15 s |
+| `demo.stress_async_insert` | `rows` 100000 | 7,300–7,500 | 9,600–9,800 | 5,700 | 18 s |
+| `demo.stress_queue` | `mode` ack | 8,000–8,300 | 9,100 | 6,800–7,000 | 14–15 s |
+| `demo.stress_queue` | `mode` fetch | 4,300–7,100 | 8,900–9,100 | 5,100–5,900 | 17–20 s |
+| `demo.stress_step_fanout` | `steps` 100000 | 6,800 | 7,800–7,900 | 4,700–5,000 | 20–21 s |
+| `demo.stress_step_tree_select` | `steps` 100000 | 3,200–4,500 | 3,500–6,900 | 3,000–4,500 | 22–33 s |
+| `demo.stress_step_tree` | `steps` 100000 | 3,300–3,400 | 3,700 | 3,200–3,300 | 30–31 s |
+| `demo.stress_async_callbacks` | `steps` 100000, `fail_pct` 0 | 2,500–2,700 | 3,200–3,400 | 2,100–2,300 | 44–47 s |
+| `demo.stress_subflows` | `children` 25000 (100,000 tasks) | 850–900 | 1,100–1,200 | 840–920 | 108–119 s |
+| `demo.stress_dag_deep` | defaults (61 tasks) | | | | 0.2–0.3 s: about 4 ms per hop |
+| `demo.stress_dag_wide` | defaults (122 tasks) | | | | 0.2–0.3 s |
 
-Earlier baselines, measured on an idle orchestrator (PG16 in a small
-container, one flow at a time):
-
-| Flow | Arguments | Tasks | Seconds | Tasks/s |
-|---|---|---|---|---|
-| `demo.stress_dag_deep` | defaults | 60 | 0.24 | ~250 (≈4 ms per hop) |
-| `demo.stress_dag_wide` | defaults | 121 | 0.29 | ~410 |
-| `demo.stress_step_fanout` | `steps` 2000 | 2001 | 2.3 | ~870 |
-| `demo.stress_async_raw` | `tasks` 10000 | 10000 | 11.2 | ~890 |
-| `demo.stress_async_callbacks` | `steps` 1000, `max_delay_ms` 2000 | 1001 | 3.5 | ~290 |
-| `demo.stress_subflows` | `children` 100 | 401 | 1.1 | ~360 |
-
-With all demos running at once (23 flows), per-hop latency on the deep chain
-rose from about 4 ms to about 225 ms.
+The async demos push their 100,000 tasks at 80,000–103,000 tasks/s.
 
 ### Library behaviour the demos surface
 
