@@ -160,7 +160,7 @@ mode that fits your environment.
 PostgREST, the web console and (optionally) the demo flows:
 
 ```sh
-# lib/async and lib/flow checked out side by side
+# pgflow and pgasync cloned side by side (else set PGFLOW_ASYNC_DIR in .env)
 cd ui/deploy
 cp .env.example .env       # change PGRST_JWT_SECRET for anything non-local
 docker compose up -d

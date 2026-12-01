@@ -59,7 +59,8 @@ PGRST_JWT_SECRET=pgflow-dev-secret-change-me-0123456789abcdef \
 
 | Service | What it does |
 |---|---|
-| `db` | Postgres 19 (`PGFLOW_PG_VERSION`, 18 or later). On first start, `deploy/initdb/` installs async, flow and `pgflow_api` from the library source tree, sets the `pgflow_authenticator` password, creates the `SELF` target and loads the demo code (`sql/demo_flows.sql`; install the flows from the console). Reachable from the host on port 5433 (`psql -h localhost -p 5433 -U postgres flowdb`). |
+| `db` | Postgres 19 (`PGFLOW_PG_VERSION`, 18 or later). Reachable from the host on port 5433 (`psql -h localhost -p 5433 -U postgres flowdb`). |
+| `installer` | Runs `deploy/install.sh` on every `up`, then exits. Installs async, flow and `pgflow_api` from the library source tree if they are missing, keeps the `pgflow_authenticator` password in sync, creates the `SELF` target if it doesn't exist and loads the demo code (`sql/demo_flows.sql`; install the flows from the console). The other services wait for it to succeed. |
 | `orchestrator` | Keeps `CALL async.main()` running, retrying every 5s. It stands in for a pg_cron watchdog. With it running, the UI's **Stop** acts as a restart; use **Pause** to halt work. |
 | `postgrest` | The API, connected as `pgflow_authenticator`. |
 | `web` | nginx serving the UI and proxying `/api/`. |
@@ -69,12 +70,21 @@ Default credentials are for development only: superuser `postgres`/`postgres`,
 `deploy/.env` (see `.env.example`).
 
 * **Library location:** the library SQL is mounted from the source tree. The
-  defaults assume `lib/flow/ui/deploy` sits next to `lib/async`. Set
-  `PGFLOW_ASYNC_DIR` / `PGFLOW_FLOW_DIR` for other layouts.
-* **When install runs:** initialization only happens when the database volume
-  is empty. After changing the libraries, either rebuild from scratch
-  (`docker compose down -v && docker compose up -d`, which deletes all
-  data) or apply the changed scripts by hand through port 5433.
+  defaults assume the `pgflow` and `pgasync` repositories are cloned side by
+  side (`src/pgflow`, `src/pgasync`). Set `PGFLOW_ASYNC_DIR` /
+  `PGFLOW_FLOW_DIR` in `deploy/.env` for other layouts (for example
+  `PGFLOW_ASYNC_DIR=../../../async`). A path that doesn't exist stops
+  `docker compose up` with `bind source path does not exist`; a directory
+  without the expected files makes the installer fail and name the setting
+  to fix.
+* **When install runs:** the installer runs on every `up` and installs
+  whatever is missing, so after a failed start fix the cause and run
+  `docker compose up -d` again; the volume doesn't need to be reset. If
+  `up` reports `service "installer" didn't complete successfully`, the
+  reason is in `docker compose logs installer`. After changing the
+  libraries, re-apply them with `docker compose run --rm installer --upgrade`
+  (the scripts upgrade in place). `docker compose down -v` still rebuilds
+  from scratch, deleting all data.
 * **Data directory:** Postgres 18+ images keep data in
   `/var/lib/postgresql/<major>/docker`, so the `pgsql` volume is mounted at
   `/var/lib/postgresql`. Changing `PGFLOW_PG_VERSION` starts a new, empty
@@ -401,9 +411,9 @@ sql/pgflow_api.sql         API schema, roles, grants
 sql/pg_cron_watchdog.sql   optional orchestrator watchdog
 sql/demo_flows.sql         demo and stress-test code (schemas demo, demo_wh); demo.install() creates the flows
 web/                       index.html, app.js, app.css, vendor/viz-global.js (MIT)
-deploy/docker-compose.yml  self-contained stack (db, orchestrator, postgrest, web)
+deploy/docker-compose.yml  self-contained stack (db, installer, orchestrator, postgrest, web)
 deploy/docker-compose.external.yml  postgrest + web against an existing database
-deploy/initdb/             first-boot install scripts for the db container
+deploy/install.sh          installer service script (installs/upgrades the libraries)
 deploy/                    nginx.conf, postgrest.conf, .env.example
 scripts/make_token.py      JWT helper (stdlib only)
 ```

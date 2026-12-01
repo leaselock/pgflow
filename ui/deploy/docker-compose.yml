@@ -1,5 +1,5 @@
-# Self-contained pgflow console: Postgres (with pgasync + pgflow + pgflow_api
-# installed on first start), an orchestrator runner, PostgREST and nginx.
+# Self-contained pgflow console: Postgres, a one-shot installer (pgasync +
+# pgflow + pgflow_api), an orchestrator runner, PostgREST and nginx.
 #
 #   cd deploy
 #   docker compose up -d
@@ -9,11 +9,16 @@
 # Every setting has a development default; override any of them in .env.
 # To run against an existing database instead, use docker-compose.external.yml.
 #
-# The library SQL is mounted from the source tree. The defaults assume this
-# file lives in lib/flow/ui/deploy next to lib/async; set PGFLOW_ASYNC_DIR /
-# PGFLOW_FLOW_DIR for other layouts.  The database is only initialized when
-# its volume is empty: `docker compose down -v` to reinstall from scratch,
-# or re-run the scripts by hand after library changes.
+# The library SQL is mounted from the source tree.  The defaults assume the
+# pgflow and pgasync repositories are cloned side by side (src/pgflow,
+# src/pgasync); set PGFLOW_ASYNC_DIR / PGFLOW_FLOW_DIR for other layouts.  A
+# missing directory stops `docker compose up` with "bind source path does not
+# exist" instead of mounting an empty one.
+#
+# The installer runs on every `up` and installs whatever is missing, so a
+# failed first start is fixed by correcting the cause and running `up` again
+# (see `docker compose logs installer`).  After library changes:
+#   docker compose run --rm installer --upgrade
 #
 # Postgres 18+ images keep data in /var/lib/postgresql/<major>/docker, so the
 # volume is mounted at /var/lib/postgresql (not .../data).  Changing
@@ -26,14 +31,19 @@ x-db-env: &db-env
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
   POSTGRES_DB: ${PGFLOW_DB:-flowdb}
 
+# psql client settings for services that connect to the db service
+x-db-client-env: &db-client-env
+  PGHOST: db
+  PGUSER: postgres
+  PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+  PGDATABASE: ${PGFLOW_DB:-flowdb}
+
 services:
   db:
     image: postgres:${PGFLOW_PG_VERSION:-19}
     restart: unless-stopped
     environment:
       <<: *db-env
-      PGFLOW_AUTH_PASSWORD: ${PGFLOW_AUTH_PASSWORD:-pgflow}
-      PGFLOW_DEMO: ${PGFLOW_DEMO:-true}
     command: ["postgres", "-c", "max_connections=${PGFLOW_MAX_CONNECTIONS:-300}"]
     # Docker's default /dev/shm is 64MB.  Postgres puts parallel query and
     # other dynamic shared memory there, and with many workers busy it runs
@@ -45,10 +55,6 @@ services:
       - "${PGFLOW_DB_PORT:-5433}:5432"
     volumes:
       - pgsql:/var/lib/postgresql
-      - ./initdb:/docker-entrypoint-initdb.d:ro
-      - ${PGFLOW_ASYNC_DIR:-../../../async}:/pgflow/async:ro
-      - ${PGFLOW_FLOW_DIR:-../..}:/pgflow/flow:ro
-      - ../sql:/pgflow/api:ro
     healthcheck:
       # -h localhost: the entrypoint's temporary init server is socket-only,
       # so this only passes once initialization has finished
@@ -56,6 +62,48 @@ services:
       interval: 3s
       timeout: 3s
       retries: 60
+
+  # Installs pgasync, pgflow, pgflow_api and the demo code into the db when
+  # they are missing, then exits; the services below wait for it to succeed.
+  # Safe to re-run: it only installs what is missing (see install.sh).
+  # Bind mounts use the long syntax with create_host_path: false so a wrong
+  # path fails loudly rather than mounting a freshly created empty directory.
+  installer:
+    image: postgres:${PGFLOW_PG_VERSION:-19}
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *db-client-env
+      PGAPPNAME: pgflow_installer
+      PGFLOW_AUTH_PASSWORD: ${PGFLOW_AUTH_PASSWORD:-pgflow}
+      PGFLOW_DEMO: ${PGFLOW_DEMO:-true}
+      # shown in error messages so they name the host path to fix
+      PGFLOW_ASYNC_DIR_HOST: ${PGFLOW_ASYNC_DIR:-../../../pgasync}
+      PGFLOW_FLOW_DIR_HOST: ${PGFLOW_FLOW_DIR:-../..}
+    entrypoint: ["bash", "/pgflow/install.sh"]
+    volumes:
+      - type: bind
+        source: ./install.sh
+        target: /pgflow/install.sh
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PGFLOW_ASYNC_DIR:-../../../pgasync}
+        target: /pgflow/async
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PGFLOW_FLOW_DIR:-../..}
+        target: /pgflow/flow
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../sql
+        target: /pgflow/api
+        read_only: true
+        bind: {create_host_path: false}
 
   # Keeps the orchestrator alive (stand-in for a pg_cron watchdog).
   # async.main() returns immediately when an orchestrator already holds the
@@ -65,13 +113,10 @@ services:
     image: postgres:${PGFLOW_PG_VERSION:-19}
     restart: unless-stopped
     depends_on:
-      db:
-        condition: service_healthy
+      installer:
+        condition: service_completed_successfully
     environment:
-      PGHOST: db
-      PGUSER: postgres
-      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      PGDATABASE: ${PGFLOW_DB:-flowdb}
+      <<: *db-client-env
       PGAPPNAME: pgflow_orchestrator
       PGOPTIONS: "-c client_min_messages=warning"
     entrypoint:
@@ -88,8 +133,8 @@ services:
     image: postgrest/postgrest:${PGFLOW_POSTGREST_VERSION:-v16.5}
     restart: unless-stopped
     depends_on:
-      db:
-        condition: service_healthy
+      installer:
+        condition: service_completed_successfully
     environment:
       PGRST_DB_URI: postgres://pgflow_authenticator:${PGFLOW_AUTH_PASSWORD:-pgflow}@db:5432/${PGFLOW_DB:-flowdb}
       PGRST_DB_SCHEMAS: pgflow_api
@@ -106,8 +151,16 @@ services:
     depends_on: [postgrest]
     ports: ["${PGFLOW_WEB_PORT:-8080}:8080"]
     volumes:
-      - ../web:/usr/share/nginx/html:ro
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - type: bind
+        source: ../web
+        target: /usr/share/nginx/html
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind: {create_host_path: false}
 
 volumes:
   pgsql:
