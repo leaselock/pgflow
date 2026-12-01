@@ -92,9 +92,9 @@ check_dir() {  # mount  setting  host-path  file...
 
 ok=true
 check_dir /pgflow/async PGFLOW_ASYNC_DIR "${PGFLOW_ASYNC_DIR_HOST:-?}" \
-  async.sql async_server.sql async_ui.sql || ok=false
+  async_upgrade.sql async.sql async_server.sql async_ui.sql || ok=false
 check_dir /pgflow/flow PGFLOW_FLOW_DIR "${PGFLOW_FLOW_DIR_HOST:-?}" \
-  flow.sql flow_server.sql flow_ui.sql || ok=false
+  flow_upgrade.sql flow.sql flow_server.sql flow_ui.sql || ok=false
 check_dir /pgflow/api "(none: ui/sql is part of this repository)" "../sql" \
   pgflow_api.sql || ok=false
 $ok || fail "library source files not found (see above)"
@@ -117,9 +117,11 @@ else
   # one that detects it and is cancelled, not the orchestrator.
   export PGOPTIONS="${PGOPTIONS:-} -c deadlock_timeout=100ms"
   for f in \
+    /pgflow/async/async_upgrade.sql \
     /pgflow/async/async.sql \
     /pgflow/async/async_server.sql \
     /pgflow/async/async_ui.sql \
+    /pgflow/flow/flow_upgrade.sql \
     /pgflow/flow/flow.sql \
     /pgflow/flow/flow_server.sql \
     /pgflow/flow/flow_ui.sql \

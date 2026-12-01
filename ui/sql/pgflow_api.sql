@@ -531,7 +531,8 @@ CREATE OR REPLACE VIEW pgflow_api.control AS
     running_since,
     pid,
     last_heavy_maintenance,
-    last_light_maintenance
+    last_light_maintenance,
+    synchronous_commit
   FROM async.control;
 
 CREATE OR REPLACE VIEW pgflow_api.targets AS
@@ -715,7 +716,8 @@ CREATE OR REPLACE VIEW pgflow_api.flow_configs AS
     c.last_error_message,
     (SELECT count(*) FROM flow.flow_node fn WHERE fn.flow = c.flow)
       AS count_nodes,
-    (SELECT count(*) FROM flow.flow f WHERE f.flow = c.flow) AS count_runs
+    (SELECT count(*) FROM flow.flow f WHERE f.flow = c.flow) AS count_runs,
+    c.argument_schema
   FROM flow.v_flow_configuration c;
 
 CREATE OR REPLACE VIEW pgflow_api.flow_config_nodes AS
@@ -1235,7 +1237,8 @@ BEGIN
         'self_target', self_target,
         'self_connection_string', self_connection_string,
         'self_concurrency', self_concurrency,
-        'default_concurrency_pool_workers', default_concurrency_pool_workers)
+        'default_concurrency_pool_workers', default_concurrency_pool_workers,
+        'synchronous_commit', synchronous_commit)
       FROM async.control),
     'targets', COALESCE((
       SELECT jsonb_agg(

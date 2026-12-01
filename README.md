@@ -146,12 +146,14 @@ pgflow is tested on PostgreSQL 16 and 19.
 
 | File | Install on | Purpose |
 |---|---|---|
+| `flow_upgrade.sql` | wherever `flow.sql` goes, just before it | schema changes for existing installs ([Upgrading](#upgrading)); does nothing on a fresh install |
 | `flow.sql` | every database where flows are created or callbacks run (server and clients) | callback type, client API (`create_flow`, `push_steps`, `finish`, …) |
 | `flow_server.sql` | the orchestration server | tables, configuration, the engine (hooks into `async.main()`) |
 | `flow_ui.sql` | the orchestration server (optional, recommended) | status views, `graphviz()`, `flows()`, `task_list()` |
 
 Install pgasync first, then the flow files in the order above. The scripts are
-idempotent, so re-running them upgrades functions and views in place. Pick the
+idempotent, so re-running them upgrades functions and views in place (see
+[Upgrading](#upgrading) for schema changes). Pick the
 mode that fits your environment.
 
 ### 1. Docker: everything, with the web console and demo flows
@@ -178,8 +180,8 @@ Server, callbacks and targets all live in one database.
 
 ```sh
 psql -d mydb -v ON_ERROR_STOP=1 \
-  -f ../async/async.sql -f ../async/async_server.sql -f ../async/async_ui.sql \
-  -f flow.sql -f flow_server.sql -f flow_ui.sql
+  -f ../async/async_upgrade.sql -f ../async/async.sql -f ../async/async_server.sql -f ../async/async_ui.sql \
+  -f flow_upgrade.sql -f flow.sql -f flow_server.sql -f flow_ui.sql
 ```
 
 Configure async with at least a target the callbacks can run on, start the
@@ -208,11 +210,11 @@ in the application databases.
 
 ```sh
 # orchestration server
-psql -d orchestrator -f async.sql -f async_server.sql -f async_ui.sql \
-                     -f flow.sql  -f flow_server.sql  -f flow_ui.sql
+psql -d orchestrator -f async_upgrade.sql -f async.sql -f async_server.sql -f async_ui.sql \
+                     -f flow_upgrade.sql -f flow.sql -f flow_server.sql -f flow_ui.sql
 
 # each database where callbacks run or flows are started
-psql -d appdb -f async.sql -f flow.sql
+psql -d appdb -f async_upgrade.sql -f async.sql -f flow_upgrade.sql -f flow.sql
 psql -d appdb -c "SELECT async.server('host=orch.internal dbname=orchestrator user=... password=...')"
 ```
 
@@ -260,7 +262,7 @@ The same caveats apply as for async:
 * **`pg_dump` doesn't dump extension table data**, so flow configuration and
   history would be missing from logical backups unless the tables are
   registered with `pg_extension_config_dump()`.
-* **There are no upgrade scripts.**
+* **Upgrades use `ALTER EXTENSION flow UPDATE`.** See [Upgrading](#upgrading).
 
 For most installs the plain scripts (modes 2–4) are simpler.
 
@@ -269,6 +271,48 @@ For most installs the plain scripts (modes 2–4) are simpler.
 Use mode 2 or 3 with the plain scripts. dblink is available on all the major
 platforms. Connection strings need passwords, because the orchestrator isn't a
 superuser there. Use pg_cron, where it's offered, to keep `async.main()` running.
+
+### Upgrading
+
+flow follows the scheme described in
+[pgasync: Upgrading](../async/README.md#upgrading). In short:
+
+* **Versions are `major.minor`**, shared by the client and server parts. The
+  installed version is in `flow.control`. A minor version only changes
+  functions and views; re-running the scripts installs it. A major version
+  changes the schema (tables, composite types, dropped functions or changed
+  signatures) and comes with an upgrade file.
+* **`flow_upgrade.sql` loads before `flow.sql`.** `dist/build.sh` builds it
+  from `upgrade/<major>.0.sql`, one file per major version, and it's
+  committed. Each part skips itself on a fresh install (the scripts create the
+  latest schema directly) and on an install that already has it, so it's safe
+  to load on every deploy:
+
+  ```sh
+  psql -d mydb -v ON_ERROR_STOP=1 \
+    -f ../async/async_upgrade.sql -f ../async/async.sql -f ../async/async_server.sql -f ../async/async_ui.sql \
+    -f flow_upgrade.sql -f flow.sql -f flow_server.sql -f flow_ui.sql
+  ```
+
+  A deploy is still a list of SQL files loaded in order; add
+  `flow_upgrade.sql` to the list ahead of `flow.sql` on servers and clients.
+  If it's left out, `flow.sql` stops before changing anything:
+  `flow 1.0 is installed: load flow_upgrade.sql before flow.sql to upgrade it
+  to 2.x`.
+* **Extensions update with `ALTER EXTENSION flow UPDATE`.** `dist/build.sh`
+  writes the install script for the current version and an update script from
+  each version listed in its `RELEASED` variable. Each update script is the
+  full script, since loading it again is always safe. (Extension scripts
+  silence notices, so the "upgrading" notice only shows for plain scripts.)
+* **flow checks the pgasync version when the orchestrator starts.**
+  `flow.async_startup()` refuses to start when pgasync's major version isn't
+  one this flow release supports (currently 1 and 2). flow and pgasync are versioned
+  separately.
+
+| Version | Changes |
+|---|---|
+| 2.0 | `flow.control` records the installed version; `flow.flow_configuration.argument_schema` ([argument schemas](#argument-schemas)) |
+| 1.0 | first release (no version recorded) |
 
 ### Patches
 
@@ -397,6 +441,73 @@ SELECT flow.configure_flow('ingest_property', '{
 A pool that isn't defined in async's `concurrency_pools` configuration gets
 `async.control.default_concurrency_pool_workers` slots (4 by default); define
 it there to size it explicitly.
+
+### Argument schemas
+
+`argument_schema` (flow level, optional) is a JSON schema for the flow's
+arguments. `flow.create_flow()` checks the arguments against it on the
+server, so every run is checked, whether it's started from SQL, from a client
+database, as a child flow or from the console. Invalid arguments raise
+`invalid_parameter_value` (SQLSTATE 22023) listing every problem, and the run
+isn't created. NULL arguments are checked as `{}`. Flows without a schema
+aren't checked.
+
+```sql
+SELECT flow.configure_flow('load_day', '{
+  "argument_schema": {
+    "type": "object",
+    "required": ["day"],
+    "properties": {
+      "day": {"type": "string", "format": "date", "description": "business day to load"},
+      "tables": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+      "mode": {"enum": ["full", "incremental"], "default": "incremental"},
+      "batch_size": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 5000}
+    },
+    "x-order": ["day", "tables", "mode", "batch_size"],
+    "additionalProperties": false
+  },
+  "nodes": [ ... ]
+}');
+
+SELECT flow.create_flow('load_day', '{"day": "2026-13-01", "mode": "fast"}');
+-- ERROR:  Invalid arguments for flow load_day: $.day: not a valid date; $.mode: must be one of "full", "incremental"
+```
+
+The check is a small validator written in PL/pgSQL, so it needs no
+extensions. It supports this subset of JSON Schema:
+
+| Keywords | Notes |
+|---|---|
+| `type` | `string`, `number`, `integer`, `boolean`, `object`, `array`, `null`, or a list of them. A number with no fraction counts as an integer |
+| `enum`, `const` | |
+| `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` | numbers |
+| `minLength`, `maxLength`, `pattern` | `pattern` is a PostgreSQL regular expression, unanchored as in JSON Schema |
+| `format` | `date`, `date-time`, `time`, `uuid`, `interval`: the value must convert to the PostgreSQL type |
+| `properties`, `required`, `additionalProperties` | `additionalProperties` may be `false` or a schema |
+| `items`, `minItems`, `maxItems`, `uniqueItems` | `items` is a single schema for every element |
+| `title`, `description`, `default`, `examples`, `$schema`, `$comment`, `x-…` | annotations, not checked. `x-` keys are free for user interface hints |
+
+* **Unsupported keywords are rejected** when the flow is configured
+  (`flow.json_schema_check()`), so no part of a schema is silently ignored.
+  That includes `$ref`, `anyOf`, `oneOf`, `allOf`, `not`, `if` and
+  `patternProperties`.
+* **Defaults aren't applied.** The arguments the flow receives are exactly the
+  ones passed; `default` is for user interfaces.
+* **Reconfiguring replaces the schema** like `concurrency_group_routine`; an
+  omitted `argument_schema` removes it. With `_append := true`, an omitted
+  schema keeps the current one.
+* **The console builds a form from the schema** when it's an object with
+  `properties`: text, number, date and time inputs, checkboxes for booleans,
+  and a list for `enum`; other property types get a small JSON box. The form
+  starts from the schema's `default` values, and the JSON text sits beside it,
+  kept in sync both ways: edit a field and the JSON follows, edit the JSON
+  and the form follows once it parses. Keys the form doesn't know are kept.
+  The server checks the arguments either way.
+* **`x-order`** (a list of property names) sets the form's field order.
+  jsonb doesn't keep keys in the order they were written, so without it the
+  fields appear in jsonb's order.
+* **`flow.json_schema_errors(schema, value)`** returns the problems as an
+  array without raising, for checking arguments ahead of time.
 
 ### Things to know
 

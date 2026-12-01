@@ -187,7 +187,8 @@ CREATE OR REPLACE VIEW flow.v_flow_configuration AS
     f.flow_id AS last_execution_flow_id,
     fl.count_flows_running::INT,
     0 AS count_flows_pending,
-    fs.first_error AS last_error_message
+    fs.first_error AS last_error_message,
+    fc.argument_schema
   FROM flow.flow_configuration fc
   LEFT JOIN
   (

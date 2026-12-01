@@ -101,7 +101,7 @@ const settings = {
 class ApiError extends Error {
   constructor(status, body) {
     const msg = (body && (body.message || body.hint)) || `HTTP ${status}`;
-    super(body && body.details ? `${msg}\n${body.details}` : msg);
+    super(body && body.details && !String(msg).includes(body.details) ? `${msg}\n${body.details}` : msg);
     this.status = status;
     this.body = body;
   }
@@ -271,6 +271,7 @@ function pager(offset, limit, total, shown) {
 
 function modal(html, onSubmit) {
   const dlg = $('#modal');
+  dlg.classList.remove('wide');
   dlg.innerHTML = `<form method="dialog">${html}</form>`;
   const form = $('form', dlg);
   form.addEventListener('submit', async ev => {
@@ -851,21 +852,173 @@ async function pageRuns(query) {
   onResize(() => load());
 }
 
+/* Flow arguments.  With an argument_schema (an object with properties), the
+ * dialog shows a form generated from the schema and the JSON text side by
+ * side, kept in sync both ways: editing a field rewrites the JSON, and
+ * editing the JSON (once it parses) refills the form.  Keys the form doesn't
+ * know are kept.  Without a schema, only the JSON text box is shown.  The
+ * server validates the arguments either way.
+ */
+function schemaTypes(s) { return [].concat(s && s.type || []); }
+
+function argKind(s) {
+  const types = schemaTypes(s);
+  if (Array.isArray(s.enum)) return 'enum';
+  if (types.length === 1 && types[0] === 'boolean') return 'boolean';
+  if (types.length === 1 && (types[0] === 'integer' || types[0] === 'number')) return 'number';
+  if (types.length === 1 && types[0] === 'string') return 'string';
+  return 'json';
+}
+
+function argField(name, s, required) {
+  const label = esc(s.title || name) + (required ? ' *' : '');
+  const help = s.description ? `<small class="muted">${esc(s.description)}</small>` : '';
+  const kind = argKind(s);
+  const attrs = `data-arg="${esc(name)}" data-kind="${kind}"`;
+  let input;
+  if (kind === 'enum') {
+    input = `<select ${attrs}>${required ? '' : '<option value=""></option>'}${s.enum.map((v, i) =>
+      `<option value="${i}">${esc(typeof v === 'string' ? v : JSON.stringify(v))}</option>`).join('')}</select>`;
+  } else if (kind === 'boolean') {
+    return `<label class="field-check"><input type="checkbox" ${attrs}> ${label}${help}</label>`;
+  } else if (kind === 'number') {
+    const lim = ['minimum', 'maximum'].map(k => s[k] !== undefined ? ` ${k.slice(0, 3)}="${s[k]}"` : '').join('');
+    input = `<input type="number" ${attrs} step="${schemaTypes(s)[0] === 'integer' ? 1 : 'any'}"${lim}${required ? ' required' : ''}>`;
+  } else if (kind === 'string') {
+    const t = { 'date': 'date', 'date-time': 'datetime-local', 'time': 'time' }[s.format] || 'text';
+    input = `<input type="${t}" ${attrs} data-format="${esc(s.format || '')}"${t === 'datetime-local' ? ' step="1"' : ''}${required ? ' required' : ''}>`;
+  } else {
+    input = `<textarea rows="2" class="mono" ${attrs} placeholder="JSON"></textarea>`;
+  }
+  return `<label class="field"><span>${label}</span>${input}${help}</label>`;
+}
+
+/* datetime-local has no zone: values carry the browser's offset */
+function localWithOffset(v) {
+  const d = new Date(v), off = -d.getTimezoneOffset(), a = Math.abs(off);
+  return v + (v.length === 16 ? ':00' : '') + (off < 0 ? '-' : '+') +
+    String(Math.floor(a / 60)).padStart(2, '0') + ':' + String(a % 60).padStart(2, '0');
+}
+function toLocalInput(v) {
+  const d = new Date(v);
+  if (isNaN(d)) return '';
+  const p = x => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/* form -> values; a field left empty means the key is absent */
+function readArgForm(box, schema) {
+  const out = {};
+  $$('[data-arg]', box).forEach(el => {
+    const name = el.dataset.arg, kind = el.dataset.kind, v = el.value;
+    if (kind === 'boolean') { out[name] = el.checked; return; }
+    if (v === '') return;
+    if (kind === 'enum') out[name] = schema.properties[name].enum[Number(v)];
+    else if (kind === 'number') out[name] = Number(v);
+    else if (kind === 'json') {
+      try { out[name] = JSON.parse(v); } catch (e) { throw new Error(`${name}: not valid JSON (${e.message})`); }
+    }
+    else if (el.dataset.format === 'date-time') out[name] = localWithOffset(v);
+    else out[name] = v;
+  });
+  return out;
+}
+
+/* values -> form */
+function fillArgForm(box, schema, args) {
+  $$('[data-arg]', box).forEach(el => {
+    const name = el.dataset.arg, kind = el.dataset.kind, has = Object.prototype.hasOwnProperty.call(args, name), v = args[name];
+    if (kind === 'boolean') { el.checked = has ? v === true : false; return; }
+    if (!has || v === null) { el.value = ''; return; }
+    if (kind === 'enum') {
+      const i = schema.properties[name].enum.findIndex(e => JSON.stringify(e) === JSON.stringify(v));
+      el.value = i < 0 ? '' : String(i);
+    } else if (kind === 'json') el.value = JSON.stringify(v);
+    else if (el.dataset.format === 'date-time') el.value = toLocalInput(v);
+    else el.value = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  });
+}
+
+/* properties in display order: "x-order" (a list of names) first, then the
+ * rest.  Needed because jsonb doesn't keep the order keys were written in.
+ */
+function orderedProps(schema) {
+  const props = Object.entries(schema.properties || {});
+  const order = Array.isArray(schema['x-order']) ? schema['x-order'] : [];
+  const rank = k => { const i = order.indexOf(k); return i < 0 ? order.length : i; };
+  return props.map((p, i) => [p, i]).sort((a, b) => rank(a[0][0]) - rank(b[0][0]) || a[1] - b[1]).map(([p]) => p);
+}
+
+/* default arguments from the schema's top-level defaults */
+function schemaDefaults(schema) {
+  const out = {};
+  orderedProps(schema).forEach(([k, s]) => { if (s && s.default !== undefined) out[k] = s.default; });
+  return out;
+}
+
+function renderArgs(box, schema) {
+  const formable = !!(schema && schema.properties && typeof schema.properties === 'object' &&
+    (!schema.type || schema.type === 'object'));
+  const start = formable ? schemaDefaults(schema) : {};
+  const textarea = `<textarea name="args" rows="${formable ? 9 : 6}" class="mono args-json">${esc(JSON.stringify(start, null, 2))}</textarea>`;
+  if (!formable) {
+    box.innerHTML = `<label class="field"><span>Arguments (JSON, passed to every node as flow_arguments)</span>${textarea}</label>`;
+    return;
+  }
+  const req = new Set(schema.required || []);
+  box.innerHTML = `<div class="field"><span>Arguments${schema.description ? ': ' + esc(schema.description) : ''}</span></div>
+    <div class="args-split">
+      <div class="arg-form">${orderedProps(schema).map(([k, s]) => argField(k, s || {}, req.has(k))).join('')}</div>
+      <label class="field"><span>JSON (edit either side)</span>${textarea}<small class="muted args-status">Checked against the flow's argument schema when the run starts.</small></label>
+    </div>`;
+  const ta = $('.args-json', box), status = $('.args-status', box);
+  const known = new Set(Object.keys(schema.properties));
+  fillArgForm(box, schema, start);
+  /* form -> JSON, keeping keys the form doesn't show */
+  $('.arg-form', box).addEventListener('input', () => {
+    let current = {};
+    try { const p = JSON.parse(ta.value); if (p && typeof p === 'object' && !Array.isArray(p)) current = p; } catch { /* rewritten below */ }
+    try {
+      const extra = Object.fromEntries(Object.entries(current).filter(([k]) => !known.has(k)));
+      ta.value = JSON.stringify({ ...readArgForm(box, schema), ...extra }, null, 2);
+      status.textContent = 'Checked against the flow\'s argument schema when the run starts.';
+      status.classList.remove('err-text');
+    } catch (e) { status.textContent = e.message; status.classList.add('err-text'); }
+  });
+  /* JSON -> form, once it parses to an object */
+  ta.addEventListener('input', () => {
+    let v;
+    try { v = JSON.parse(ta.value); } catch (e) { status.textContent = 'Not valid JSON yet: ' + e.message; status.classList.add('err-text'); return; }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) { status.textContent = 'Arguments must be a JSON object'; status.classList.add('err-text'); return; }
+    fillArgForm(box, schema, v);
+    const unknown = Object.keys(v).filter(k => !known.has(k));
+    status.textContent = unknown.length ? `Not in the schema: ${unknown.join(', ')}` : 'Checked against the flow\'s argument schema when the run starts.';
+    status.classList.toggle('err-text', unknown.length > 0 && schema.additionalProperties === false);
+  });
+}
+
 async function runFlowDialog(flow, flows) {
   let nodes = [];
   if (flow) {
     try { nodes = await api.get('flow_config_nodes', { flow: 'eq.' + flow, select: 'node', order: 'node' }); } catch { /* ignore */ }
   }
-  modal(`<h3>Run flow</h3>
+  const schemaOf = async f => {
+    if (!f) return null;
+    try { return (await api.get('flow_configs', { flow: 'eq.' + f, select: 'argument_schema' }))[0]?.argument_schema || null; }
+    catch { return null; }
+  };
+  const schema = await schemaOf(flow);
+  const form = modal(`<h3>Run flow</h3>
     <label class="field"><span>Flow</span>${flow
       ? `<input name="flow" value="${esc(flow)}" readonly>`
       : `<select name="flow" required><option value=""></option>${flows.map(f => `<option>${esc(f)}</option>`).join('')}</select>`}</label>
-    <label class="field"><span>Arguments (JSON, passed to every node as flow_arguments)</span><textarea name="args" rows="6">{}</textarea></label>
+    <div id="args-box"></div>
     <label class="field"><span>Priority (optional, -99..99, lower runs first)</span><input name="priority" type="number" min="-99" max="99"></label>
     ${nodes.length ? `<div class="field"><span>Only run these nodes (optional; others resolve as empty)</span><div class="checklist">${nodes.map(n => `<label><input type="checkbox" name="only" value="${esc(n.node)}">${esc(n.node)}</label>`).join('')}</div></div>` : ''}
     <div class="form-error err-text"></div>
     <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="primary" value="ok">Run</button></div>`,
   async fd => {
+    /* the JSON text is always current: the form writes through to it */
     let args;
     try { args = JSON.parse(fd.get('args') || '{}'); } catch (e) { throw new Error('Arguments are not valid JSON: ' + e.message); }
     const only = fd.getAll('only');
@@ -877,6 +1030,15 @@ async function runFlowDialog(flow, flows) {
     toast(`Started flow run #${id}`);
     location.hash = `#/runs/${id}`;
   });
+  if (flow) form.closest('dialog').classList.toggle('wide', !!schema);
+  const box = $('#args-box', form);
+  renderArgs(box, schema);
+  const sel = $('select[name=flow]', form);
+  if (sel) sel.onchange = async () => {
+    const s = await schemaOf(sel.value);
+    form.closest('dialog').classList.toggle('wide', !!s);
+    renderArgs(box, s);
+  };
 }
 
 /* ---------- run detail */
@@ -1648,8 +1810,9 @@ async function pageServerSettings() {
       const control = await api.get('control');
       const c = control[0] || {};
       $('#control').innerHTML = `<dl class="kv">
-        ${['workers', 'idle_sleep', 'default_timeout', 'task_keep_duration', 'light_maintenance_sleep', 'heavy_maintenance_sleep', 'self_target', 'self_connection_string', 'self_concurrency', 'default_concurrency_pool_workers', 'debug_log']
-          .map(k => `<dt>${esc(k)}</dt><dd class="${k.includes('connection') ? 'mono' : ''}" title="${esc(c[k] ?? '')}">${esc(c[k] ?? '')}</dd>`).join('')}
+        ${['workers', 'idle_sleep', 'default_timeout', 'task_keep_duration', 'light_maintenance_sleep', 'heavy_maintenance_sleep', 'self_target', 'self_connection_string', 'self_concurrency', 'default_concurrency_pool_workers', 'synchronous_commit', 'debug_log']
+          .map(k => { const v = k === 'synchronous_commit' && c[k] == null ? 'inherited from the server' : (c[k] ?? '');
+            return `<dt>${esc(k)}</dt><dd class="${k.includes('connection') ? 'mono' : ''}" title="${esc(v)}">${esc(v)}</dd>`; }).join('')}
         <dt>loop routines</dt><dd class="mono">${esc((c.loop_routines || []).join(', '))}</dd>
         <dt>last maintenance</dt><dd>light ${timeCell(c.last_light_maintenance)}, heavy ${timeCell(c.last_heavy_maintenance)}</dd>
       </dl>${can.admin() ? `<div style="margin-top:10px"><button class="small" id="dbg">${c.debug_log ? 'Disable' : 'Enable'} debug log</button></div>` : ''}`;
@@ -1670,6 +1833,8 @@ const CONTROL_FIELDS = [
   ['self_connection_string', 'text', 'Connection string the orchestrator uses to reach itself'],
   ['self_concurrency', 'number', 'Workers reserved for internal tasks'],
   ['default_concurrency_pool_workers', 'number', 'Default max workers for ad-hoc pools'],
+  ['synchronous_commit', 'select', 'Commit durability of the orchestrator session (applied when it starts)',
+    [['', 'inherit from the server'], ['off', 'off'], ['local', 'local'], ['on', 'on'], ['remote_write', 'remote_write'], ['remote_apply', 'remote_apply']]],
 ];
 
 async function pageConfig() {
@@ -1686,9 +1851,11 @@ async function pageConfig() {
       <div class="muted" style="margin-bottom:8px;font-size:12.5px">Every target already has a pool of the same name. Add pools here to throttle groups of tasks across targets.</div><div id="pools"></div></div>
     <div class="card"><h2>JSON preview</h2><pre id="preview"></pre></div>`;
 
-  $('#control').innerHTML = CONTROL_FIELDS.map(([k, type, help]) => `
+  $('#control').innerHTML = CONTROL_FIELDS.map(([k, type, help, options]) => `
     <label class="field" style="display:flex;flex-direction:column;gap:3px"><span class="muted" style="font-size:12px">${esc(k)} - ${esc(help)}</span>
-    <input data-c="${k}" type="${type}" ${type === 'number' ? 'step="any"' : ''} value="${esc(cfg.control[k] ?? '')}"></label>`).join('');
+    ${type === 'select'
+      ? `<select data-c="${k}">${options.map(([v, l]) => `<option value="${esc(v)}"${(cfg.control[k] ?? '') === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`
+      : `<input data-c="${k}" type="${type}" ${type === 'number' ? 'step="any"' : ''} value="${esc(cfg.control[k] ?? '')}">`}</label>`).join('');
 
   const targetRow = t => `<tr>
     <td><input data-f="target" value="${esc(t.target || '')}" style="width:140px" ${original.has(t.target) ? 'readonly title="rename not supported"' : ''}></td>
@@ -1708,6 +1875,8 @@ async function pageConfig() {
   const collect = () => {
     const control = {};
     $$('[data-c]').forEach(i => {
+      /* a select's empty choice means null (e.g. inherit synchronous_commit) */
+      if (i.tagName === 'SELECT') { control[i.dataset.c] = i.value === '' ? null : i.value; return; }
       if (i.value === '') return;
       control[i.dataset.c] = i.type === 'number' ? Number(i.value) : i.value;
     });

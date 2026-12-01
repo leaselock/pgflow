@@ -448,6 +448,18 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_step_fanout', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "one node pushes N dynamic steps",
+      "properties": {
+        "steps": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 500, "description": "steps to push"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "average sleep per unit of work (ms; 0 = SELECT 0)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize sleeps between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "chance a unit of work fails (%)"}
+      },
+      "x-order": ["steps", "sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.ssf_fanout", "target": "DEMO_WIDE",
        "node_routine": "demo.ssf_plan", "step_routine": "demo.work",
@@ -505,7 +517,19 @@ $$ LANGUAGE SQL IMMUTABLE;
 CREATE OR REPLACE PROCEDURE demo.configure_stress_dag_wide() AS
 $cfg$
 BEGIN
-  PERFORM flow.configure_flow('demo.stress_dag_wide', demo.dag_config('demo.sdw', 12, 10, 50));
+  PERFORM flow.configure_flow('demo.stress_dag_wide',
+    jsonb_build_object('argument_schema', $s${
+      "type": "object",
+      "description": "122 node DAG",
+      "properties": {
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "average sleep per unit of work (ms; 0 = SELECT 0)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize sleeps between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "chance a unit of work fails (%)"}
+      },
+      "x-order": ["sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    }$s$::JSONB)
+    || demo.dag_config('demo.sdw', 12, 10, 50));
 END;
 $cfg$ LANGUAGE plpgsql;
 
@@ -517,7 +541,19 @@ $cfg$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.configure_stress_dag_deep() AS
 $cfg$
 BEGIN
-  PERFORM flow.configure_flow('demo.stress_dag_deep', jsonb_build_object('nodes',
+  PERFORM flow.configure_flow('demo.stress_dag_deep',
+    jsonb_build_object('argument_schema', $s${
+      "type": "object",
+      "description": "60 node chain",
+      "properties": {
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "average sleep per unit of work (ms; 0 = SELECT 0)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize sleeps between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "chance a unit of work fails (%)"}
+      },
+      "x-order": ["sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    }$s$::JSONB)
+    || jsonb_build_object('nodes',
     (
       SELECT jsonb_agg(n)
       FROM
@@ -598,6 +634,18 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_async_raw', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "raw async tasks",
+      "properties": {
+        "tasks": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 2000, "description": "tasks to push"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "pg_sleep per task (ms; 0 = SELECT 0)"},
+        "priority": {"type": "integer", "default": 0, "description": "async task priority (lower runs first)"},
+        "target": {"type": "string", "default": "DEMO_WIDE", "minLength": 1, "description": "async target the tasks run on"}
+      },
+      "x-order": ["tasks", "sleep_ms", "priority", "target"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.sar_push", "target": "SELF", "routine": "demo.sar_push"},
       {"node": "demo.sar_wait", "target": "SELF", "routine": "demo.sar_wait",
@@ -638,6 +686,20 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_pool_contention', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "a wide and a narrow pool competing",
+      "properties": {
+        "wide_steps": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 400, "description": "short steps on the 32 slot target"},
+        "narrow_steps": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 40, "description": "slow steps on the 2 slot target"},
+        "wide_sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 20, "description": "sleep per wide step (ms)"},
+        "narrow_sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 200, "description": "sleep per narrow step (ms)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize sleeps between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "chance a unit of work fails (%)"}
+      },
+      "x-order": ["wide_steps", "narrow_steps", "wide_sleep_ms", "narrow_sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.spc_start", "target": "SELF", "routine": "demo.noop"},
       {"node": "demo.spc_wide", "target": "DEMO_WIDE",
@@ -685,6 +747,17 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_async_callbacks', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "yielded tasks finished by simulated callbacks",
+      "properties": {
+        "steps": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 300, "description": "yielded steps"},
+        "max_delay_ms": {"type": "number", "minimum": 0, "maximum": 600000, "default": 3000, "description": "longest callback delay (ms)"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 5, "description": "chance a callback reports failure (%)"}
+      },
+      "x-order": ["steps", "max_delay_ms", "fail_pct"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.sac_requests", "target": "DEMO_ASYNC", "synchronous": true,
        "node_routine": "demo.sac_plan", "step_routine": "demo.sac_request",
@@ -732,6 +805,16 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_subflows', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "one child flow per step",
+      "properties": {
+        "children": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": 50, "description": "child flows to start"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "average sleep per unit of work (ms; 0 = SELECT 0)"}
+      },
+      "x-order": ["children", "sleep_ms"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.ssub_spawn", "target": "DEMO_ASYNC", "synchronous": true,
        "node_routine": "demo.ssub_plan", "steps_to_flow": "demo.stress_subflow_child"},
@@ -852,6 +935,17 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_async_insert', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "async per-task overhead",
+      "properties": {
+        "rows": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000, "description": "rows to insert, one async task each"},
+        "priority": {"type": "integer", "default": 0, "description": "async task priority (lower runs first)"},
+        "target": {"type": "string", "default": "DEMO_WIDE", "minLength": 1, "description": "async target the tasks run on"}
+      },
+      "x-order": ["rows", "priority", "target"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.sai_prepare", "target": "SELF", "routine": "demo.sai_prepare"},
       {"node": "demo.sai_push", "target": "SELF", "routine": "demo.sai_push",
@@ -950,7 +1044,20 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.configure_stress_step_tree() AS
 $cfg$
 BEGIN
-  PERFORM flow.configure_flow('demo.stress_step_tree', demo.tree_config('demo.stt', 10, 100));
+  PERFORM flow.configure_flow('demo.stress_step_tree',
+    jsonb_build_object('argument_schema', $s${
+      "type": "object",
+      "description": "dynamic steps over a 100 node tree",
+      "properties": {
+        "steps": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000, "description": "steps spread over the tree"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "average sleep per unit of work (ms; 0 = SELECT 0)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize sleeps between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "chance a unit of work fails (%)"}
+      },
+      "x-order": ["steps", "sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    }$s$::JSONB)
+    || demo.tree_config('demo.stt', 10, 100));
 END;
 $cfg$ LANGUAGE plpgsql;
 
@@ -1037,6 +1144,17 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_async_select', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "async per-task overhead with no work",
+      "properties": {
+        "tasks": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000, "description": "SELECT 0 tasks to push"},
+        "priority": {"type": "integer", "default": 0, "description": "async task priority (lower runs first)"},
+        "target": {"type": "string", "default": "DEMO_WIDE", "minLength": 1, "description": "async target the tasks run on"}
+      },
+      "x-order": ["tasks", "priority", "target"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.sas_push", "target": "SELF", "routine": "demo.sas_push"},
       {"node": "demo.sas_wait", "target": "SELF", "routine": "demo.sas_wait",
@@ -1061,6 +1179,16 @@ CREATE OR REPLACE PROCEDURE demo.configure_stress_step_tree_select() AS
 $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_step_tree_select',
+    jsonb_build_object('argument_schema', $s${
+      "type": "object",
+      "description": "flow per-step overhead",
+      "properties": {
+        "steps": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000, "description": "PERFORM 0 steps spread over the tree"}
+      },
+      "x-order": ["steps"],
+      "additionalProperties": false
+    }$s$::JSONB)
+    ||
     demo.tree_config('demo.sts', 10, 100, 'demo.noop'));
 END;
 $cfg$ LANGUAGE plpgsql;
@@ -1232,6 +1360,22 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.stress_queue', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "queue mode throughput",
+      "properties": {
+        "tasks": {"type": "integer", "minimum": 1, "maximum": 10000000,
+                  "default": 100000, "description": "tasks to queue"},
+        "consumers": {"type": "integer", "minimum": 1, "maximum": 32,
+                      "default": 4, "description": "concurrent get_tasks_wait() loops"},
+        "batch": {"type": "integer", "minimum": 1, "maximum": 10000,
+                  "default": 500, "description": "tasks claimed per get_tasks_wait() call"},
+        "mode": {"enum": ["ack", "fetch"], "default": "ack",
+                 "description": "ack: async.finish() each task; fetch: fetch and forget"}
+      },
+      "x-order": ["tasks", "consumers", "batch", "mode"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.sq_push", "target": "SELF", "routine": "demo.sq_push"},
       {"node": "demo.sq_consumers", "target": "DEMO_WIDE",
@@ -1528,6 +1672,20 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.etl_nightly', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "nightly ETL over synthetic orders",
+      "properties": {
+        "orders": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 20000, "description": "orders to generate"},
+        "days": {"type": "integer", "minimum": 1, "maximum": 366, "default": 14, "description": "days of orders (one fact load step per day)"},
+        "customers": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 500, "description": "customers to generate"},
+        "max_source_orders": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 200000, "description": "cap on the source table"},
+        "inject_bad_rows": {"type": "boolean", "default": false, "description": "add rows that fail the data quality gate"},
+        "step_sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per fact load step (ms)"}
+      },
+      "x-order": ["orders", "days", "customers", "max_source_orders", "inject_bad_rows", "step_sleep_ms"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.etl_generate_source", "target": "SELF", "routine": "demo.etl_generate_source"},
       {"node": "demo.etl_extract_customers", "target": "SELF", "routine": "demo.etl_extract_customers",
@@ -1594,6 +1752,15 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.matview_refresh', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "refresh materialized views in dependency order",
+      "properties": {
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per refresh (ms)"}
+      },
+      "x-order": ["sleep_ms"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.mvr_daily_sales", "target": "SELF", "routine": "demo.mv_refresh"},
       {"node": "demo.mvr_monthly_sales", "target": "SELF", "routine": "demo.mv_refresh",
@@ -1720,6 +1887,18 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.partition_maintenance', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "daily partition maintenance",
+      "properties": {
+        "days_ahead": {"type": "integer", "minimum": 0, "maximum": 366, "default": 7, "description": "partitions to create ahead"},
+        "history_days": {"type": "integer", "minimum": 0, "maximum": 3660, "default": 21, "description": "days of history to create on first run"},
+        "retain_days": {"type": "integer", "minimum": 1, "maximum": 3660, "default": 14, "description": "drop partitions older than this"},
+        "rows": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 5000, "description": "rows to ingest into today's partition"}
+      },
+      "x-order": ["days_ahead", "history_days", "retain_days", "rows"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.pm_ensure_parent", "target": "SELF", "routine": "demo.pm_ensure_parent"},
       {"node": "demo.pm_create_partitions", "target": "SELF",
@@ -1830,6 +2009,17 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.backfill_chunked', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "chunked backfill of a new column",
+      "properties": {
+        "rows": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 200000, "description": "rows in the table"},
+        "chunk": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 10000, "description": "rows per chunk step"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per chunk (ms)"}
+      },
+      "x-order": ["rows", "chunk", "sleep_ms"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.bf_prepare", "target": "SELF", "routine": "demo.bf_prepare"},
       {"node": "demo.bf_backfill", "target": "DEMO_WIDE",
@@ -1942,6 +2132,18 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.tenant_fanout', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "one child flow per tenant",
+      "properties": {
+        "tenants": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 12, "description": "tenants (t01, t02, ...)"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 300, "description": "sleep per tenant stage (ms)"},
+        "fail_tenant": {"type": "string", "pattern": "^t[0-9]+$", "description": "tenant whose transform fails, e.g. t03"},
+        "fail_on_tenant_error": {"type": "boolean", "default": true, "description": "fail the summary when a tenant failed"}
+      },
+      "x-order": ["tenants", "sleep_ms", "fail_tenant", "fail_on_tenant_error"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.tf_tenants", "target": "DEMO_ASYNC", "synchronous": true,
        "node_routine": "demo.tf_list_tenants", "steps_to_flow": "demo.tenant_sync"},
@@ -2035,6 +2237,18 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.wait_for_upstream', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "sensor waiting for an upstream export",
+      "properties": {
+        "export_delay_s": {"type": "number", "minimum": 0, "maximum": 3600, "default": 8, "description": "seconds until the upstream export appears"},
+        "never_export": {"type": "boolean", "default": false, "description": "the export never appears (the sensor gives up)"},
+        "max_attempts": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 15, "description": "sensor checks before giving up"},
+        "poll_s": {"type": "number", "minimum": 0.1, "maximum": 3600, "default": 2, "description": "seconds between sensor checks"}
+      },
+      "x-order": ["export_delay_s", "never_export", "max_attempts", "poll_s"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.wfu_upstream_export", "target": "SELF", "routine": "demo.wfu_upstream"},
       {"node": "demo.wfu_wait_for_export", "target": "SELF", "routine": "demo.wfu_sensor",
@@ -2069,6 +2283,15 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.timeout_and_cleanup', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "a job that times out, then cleanup",
+      "properties": {
+        "job_s": {"type": "number", "minimum": 0, "maximum": 3600, "default": 30, "description": "how long the job runs (it times out after 5 s)"}
+      },
+      "x-order": ["job_s"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.tc_long_job", "target": "SELF", "routine": "demo.tc_long_job",
        "node_timeout": "5 seconds"},
@@ -2136,6 +2359,17 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.best_effort_fanout', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "notify partners, tolerate failures",
+      "properties": {
+        "partners": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 40, "description": "partners to notify"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 15, "description": "chance a notification fails (%)"},
+        "latency_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 150, "description": "average notification latency (ms)"}
+      },
+      "x-order": ["partners", "fail_pct", "latency_ms"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.bef_notify", "target": "DEMO_WIDE",
        "node_routine": "demo.bef_plan", "step_routine": "demo.bef_notify",
@@ -2198,6 +2432,15 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.pipeline', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "extract, transform in 6 parallel parts, load, report",
+      "properties": {
+        "fail_part": {"type": "integer", "minimum": 1, "maximum": 6, "description": "make this transform part fail"}
+      },
+      "x-order": ["fail_part"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.extract", "target": "SELF", "routine": "demo.extract"},
       {"node": "demo.transform", "target": "SELF", "empty": false,
@@ -2353,6 +2596,15 @@ $cfg$
 BEGIN
   PERFORM flow.configure_flow('demo.cleanup', $j$
   {
+    "argument_schema": {
+      "type": "object",
+      "description": "remove demo data",
+      "properties": {
+        "results": {"type": "boolean", "default": false, "description": "also clear the stress test results"}
+      },
+      "x-order": ["results"],
+      "additionalProperties": false
+    },
     "nodes": [
       {"node": "demo.cln_check", "target": "SELF", "routine": "demo.cln_check"},
       {"node": "demo.cln_warehouse", "target": "SELF", "routine": "demo.cln_warehouse",

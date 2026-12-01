@@ -199,6 +199,14 @@ dialog form { padding: 18px 20px; display: flex; flex-direction: column; gap: 12
 dialog h3 { margin: 0; font-size: 16px; }
 dialog .field { display: flex; flex-direction: column; gap: 4px; }
 dialog .field > span { font-size: 12px; color: var(--text-2); }
+dialog.wide { width: min(1040px, 96vw); }
+.args-split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; align-items: start; }
+.args-split .args-json { min-height: 220px; resize: vertical; }
+@media (max-width: 760px) { .args-split { grid-template-columns: 1fr; } }
+.arg-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px 14px; max-height: 50vh; overflow: auto; align-content: start; }
+dialog .field small { font-size: 11.5px; }
+.field-check { display: flex; gap: 6px; align-items: center; font-size: 12.5px; flex-wrap: wrap; }
+.field-check small { flex-basis: 100%; }
 dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .checklist { display: flex; flex-wrap: wrap; gap: 6px 14px; max-height: 160px; overflow: auto; padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
 .checklist label { font-size: 12.5px; display: flex; gap: 5px; align-items: center; }

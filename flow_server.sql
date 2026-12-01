@@ -29,7 +29,11 @@ CREATE TABLE flow.flow_configuration
 (
   flow TEXT PRIMARY KEY,
   concurrency_group_routine TEXT 
-    CHECK (concurrency_group_routine SIMILAR TO '[a-z]+[a-z_0-9]*.?[a-z_0-9]*')
+    CHECK (concurrency_group_routine SIMILAR TO '[a-z]+[a-z_0-9]*.?[a-z_0-9]*'),
+  /* optional JSON schema (the subset flow.json_schema_check() accepts) that
+   * flow.create_flow() validates the flow arguments against
+   */
+  argument_schema JSONB
 );
 
 /* 
@@ -793,7 +797,19 @@ CREATE OR REPLACE TRIGGER on_flow_task_complete
 /* clean up processes when orchestator starts */
 CREATE OR REPLACE PROCEDURE flow.async_startup() AS
 $$
+DECLARE
+  /* pgasync major versions this flow release works with */
+  _supported_async INT[] := ARRAY[1, 2];
+  _async_version TEXT := (SELECT version FROM async.client_control);
 BEGIN
+  IF NOT split_part(_async_version, '.', 1)::INT = ANY(_supported_async)
+  THEN
+    RAISE EXCEPTION 'flow % does not support pgasync % (supported major versions: %)',
+      (SELECT version FROM flow.control),
+      _async_version,
+      array_to_string(_supported_async, ', ');
+  END IF;
+
   PERFORM async.log('Performing flow cleanup');
 
   PERFORM flow.cancel(flow_id) 
@@ -855,7 +871,16 @@ DECLARE
 
   _concurrency_group_routine TEXT 
     DEFAULT _configuration->>'concurrency_group_routine';
+
+  _argument_schema JSONB 
+    DEFAULT NULLIF(_configuration->'argument_schema', 'null');
 BEGIN
+  IF _argument_schema IS NOT NULL
+  THEN
+    PERFORM flow.json_schema_check(_argument_schema);
+  END IF;
+
+
   /* Configure async module hooks */
   PERFORM async.push_routine('STARTUP', 'flow.async_startup()');
   PERFORM async.push_routine('LOOP', 'flow.async_loop()');
@@ -912,7 +937,13 @@ BEGIN
     ON CONFLICT DO NOTHING;
 
   UPDATE flow.flow_configuration SET 
-    concurrency_group_routine = _concurrency_group_routine
+    concurrency_group_routine = _concurrency_group_routine,
+    /* with _append, an omitted schema keeps the current one */
+    argument_schema = CASE
+      WHEN _append AND NOT _configuration ? 'argument_schema' 
+        THEN argument_schema
+      ELSE _argument_schema
+    END
   WHERE flow = _flow_name;
 
   INSERT INTO flow.node (node)

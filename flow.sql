@@ -4,6 +4,35 @@
 */
 
 
+/* Refuses to load over an existing install that still needs its upgrade
+ * file: flow_upgrade.sql must be loaded before flow.sql (see "Upgrading" in
+ * README.md).  _major is this file's major version; keep it equal to the
+ * version stamp at the end of the file (dist/build.sh checks).
+ */
+DO
+$version_check$
+DECLARE
+  _major INT := 2;
+  _installed TEXT := '1.0';  /* 1.0 installs have no flow.control */
+BEGIN
+  IF to_regclass('flow.arguments') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  IF to_regclass('flow.control') IS NOT NULL
+  THEN
+    SELECT COALESCE(version, '1.0') INTO _installed FROM flow.control;
+  END IF;
+
+  IF split_part(_installed, '.', 1)::INT < _major
+  THEN
+    RAISE EXCEPTION 'flow % is installed: load flow_upgrade.sql before flow.sql to upgrade it to %.x',
+      _installed, _major;
+  END IF;
+END;
+$version_check$;
+
 DO
 $bootstrap$
 BEGIN
@@ -42,6 +71,18 @@ CREATE TYPE flow.callback_arguments_t AS
 );
 
 CREATE DOMAIN flow.flow_priority_t AS INT CHECK (value BETWEEN -99 AND 99);
+
+/* installed version (major.minor), set at the end of this script.  See
+ * "Upgrading" in README.md: schema changes for existing installs are in
+ * upgrade/<major>.0.sql, loaded through flow_upgrade.sql before this file.
+ */
+CREATE TABLE flow.control
+(
+  version TEXT
+);
+
+CREATE UNIQUE INDEX control_singleton ON flow.control((1));
+INSERT INTO flow.control DEFAULT VALUES;
 
 END;
 $bootstrap$;
@@ -586,6 +627,8 @@ BEGIN
     RETURN;
   END IF; 
 
+  PERFORM flow.validate_arguments(_flow, _arguments);
+
   INSERT INTO flow.flow(flow, 
     arguments, parent_task_id, only_these_nodes, parent_flow_id, force_priority)
   SELECT 
@@ -643,3 +686,405 @@ END;
 $$ LANGUAGE PLPGSQL;
 
 
+
+
+/*
+ * Flow argument schemas: a small JSON Schema validator in plpgsql.
+ *
+ * Supports a documented subset of JSON Schema, enough to check flow arguments
+ * and to describe a form for them:
+ *
+ *   type (string, number, integer, boolean, object, array, null, or a list)
+ *   enum, const
+ *   minimum, maximum, exclusiveMinimum, exclusiveMaximum
+ *   minLength, maxLength, pattern (PostgreSQL regular expression, unanchored)
+ *   format: date, date-time, time, uuid, interval
+ *   properties, required, additionalProperties (boolean or schema)
+ *   items (schema), minItems, maxItems, uniqueItems
+ *   annotations: title, description, default, examples, $schema, $comment,
+ *     and any key starting with "x-" (hints for user interfaces)
+ *
+ * flow.json_schema_check() rejects a schema that uses anything else, so no
+ * part of a schema is silently ignored.  Defaults are not applied to the
+ * arguments; they're for user interfaces.
+ */
+CREATE OR REPLACE FUNCTION flow.json_schema_check(
+  _schema JSONB,
+  _path TEXT DEFAULT '#') RETURNS VOID AS
+$$
+DECLARE
+  _key TEXT;
+  _value JSONB;
+  _types TEXT[] := ARRAY[
+    'string', 'number', 'integer', 'boolean', 'object', 'array', 'null'];
+BEGIN
+  IF jsonb_typeof(_schema) = 'boolean'
+  THEN
+    RETURN;
+  END IF;
+
+  IF jsonb_typeof(_schema) IS DISTINCT FROM 'object'
+  THEN
+    RAISE EXCEPTION 'argument schema %: a schema must be an object', _path;
+  END IF;
+
+  FOR _key, _value IN SELECT * FROM jsonb_each(_schema)
+  LOOP
+    CASE
+      WHEN _key IN ('title', 'description', 'default', 'examples', '$schema',
+        '$comment') OR _key LIKE 'x-%'
+      THEN
+        NULL;
+
+      WHEN _key = 'type'
+      THEN
+        IF NOT (
+          (jsonb_typeof(_value) = 'string' AND (_value #>> '{}') = ANY(_types))
+          OR (jsonb_typeof(_value) = 'array' AND jsonb_array_length(_value) > 0
+            AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(_value) t
+              WHERE jsonb_typeof(t) != 'string' OR NOT (t #>> '{}') = ANY(_types))))
+        THEN
+          RAISE EXCEPTION 'argument schema %/type: expected one of % or a list of them',
+            _path, array_to_string(_types, ', ');
+        END IF;
+
+      WHEN _key = 'enum'
+      THEN
+        IF jsonb_typeof(_value) != 'array' OR jsonb_array_length(_value) = 0
+        THEN
+          RAISE EXCEPTION 'argument schema %/enum: expected a non-empty array', _path;
+        END IF;
+
+      WHEN _key = 'const'
+      THEN
+        NULL;
+
+      WHEN _key IN ('minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum')
+      THEN
+        IF jsonb_typeof(_value) != 'number'
+        THEN
+          RAISE EXCEPTION 'argument schema %/%: expected a number', _path, _key;
+        END IF;
+
+      WHEN _key IN ('minLength', 'maxLength', 'minItems', 'maxItems')
+      THEN
+        IF jsonb_typeof(_value) != 'number' OR (_value #>> '{}')::NUMERIC < 0
+          OR (_value #>> '{}')::NUMERIC != trunc((_value #>> '{}')::NUMERIC)
+        THEN
+          RAISE EXCEPTION 'argument schema %/%: expected a non-negative integer',
+            _path, _key;
+        END IF;
+
+      WHEN _key = 'pattern'
+      THEN
+        IF jsonb_typeof(_value) != 'string'
+        THEN
+          RAISE EXCEPTION 'argument schema %/pattern: expected a string', _path;
+        END IF;
+
+        BEGIN
+          PERFORM '' ~ (_value #>> '{}');
+        EXCEPTION WHEN invalid_regular_expression THEN
+          RAISE EXCEPTION 'argument schema %/pattern: invalid regular expression: %',
+            _path, SQLERRM;
+        END;
+
+      WHEN _key = 'format'
+      THEN
+        IF (_value #>> '{}') IS NULL OR jsonb_typeof(_value) != 'string'
+          OR NOT (_value #>> '{}') = ANY(ARRAY[
+            'date', 'date-time', 'time', 'uuid', 'interval'])
+        THEN
+          RAISE EXCEPTION 'argument schema %/format: supported formats are date, date-time, time, uuid, interval',
+            _path;
+        END IF;
+
+      WHEN _key = 'uniqueItems'
+      THEN
+        IF jsonb_typeof(_value) != 'boolean'
+        THEN
+          RAISE EXCEPTION 'argument schema %/uniqueItems: expected a boolean', _path;
+        END IF;
+
+      WHEN _key = 'required'
+      THEN
+        IF jsonb_typeof(_value) != 'array' OR EXISTS (
+          SELECT 1 FROM jsonb_array_elements(_value) r
+          WHERE jsonb_typeof(r) != 'string')
+        THEN
+          RAISE EXCEPTION 'argument schema %/required: expected an array of property names',
+            _path;
+        END IF;
+
+      WHEN _key = 'properties'
+      THEN
+        IF jsonb_typeof(_value) != 'object'
+        THEN
+          RAISE EXCEPTION 'argument schema %/properties: expected an object', _path;
+        END IF;
+
+        PERFORM flow.json_schema_check(p.value, _path || '/properties/' || p.key)
+        FROM jsonb_each(_value) p;
+
+      WHEN _key IN ('additionalProperties', 'items')
+      THEN
+        PERFORM flow.json_schema_check(_value, _path || '/' || _key);
+
+      ELSE
+        RAISE EXCEPTION 'argument schema %: "%" is not supported (see flow.json_schema_check())',
+          _path, _key;
+    END CASE;
+  END LOOP;
+END;
+$$ LANGUAGE PLPGSQL IMMUTABLE;
+
+
+/* Returns the ways _value fails _schema (empty when it's valid).  The schema
+ * is assumed to have passed flow.json_schema_check().  Paths are JSONPath
+ * style: $.tables[2].name
+ */
+CREATE OR REPLACE FUNCTION flow.json_schema_errors(
+  _schema JSONB,
+  _value JSONB,
+  _path TEXT DEFAULT '$') RETURNS TEXT[] AS
+$$
+DECLARE
+  _errors TEXT[] := '{}';
+  _type TEXT := jsonb_typeof(_value);
+  _types TEXT[];
+  _text TEXT;
+  _number NUMERIC;
+  _key TEXT;
+  _item JSONB;
+  _i INT;
+BEGIN
+  IF jsonb_typeof(_schema) = 'boolean'
+  THEN
+    IF _schema = 'false'
+    THEN
+      RETURN ARRAY[format('%s: not allowed', _path)];
+    END IF;
+
+    RETURN _errors;
+  END IF;
+
+  IF _type = 'number'
+  THEN
+    _number := (_value #>> '{}')::NUMERIC;
+  ELSEIF _type = 'string'
+  THEN
+    _text := _value #>> '{}';
+  END IF;
+
+  /* type: integer is a number with no fraction; number accepts integers */
+  IF _schema ? 'type'
+  THEN
+    _types := CASE jsonb_typeof(_schema->'type')
+      WHEN 'array' THEN ARRAY(
+        SELECT jsonb_array_elements_text(_schema->'type'))
+      ELSE ARRAY[_schema->>'type']
+    END;
+
+    IF NOT (
+      _type = ANY(_types)
+      OR (_type = 'number' AND 'integer' = ANY(_types)
+        AND _number = trunc(_number)))
+    THEN
+      /* nothing else is meaningful for a value of the wrong type */
+      RETURN ARRAY[format('%s: expected %s, got %s',
+        _path,
+        array_to_string(_types, ' or '),
+        CASE
+          WHEN _type = 'number' AND _number != trunc(_number) THEN 'a number with a fraction'
+          ELSE _type
+        END)];
+    END IF;
+  END IF;
+
+  IF _schema ? 'enum' AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(_schema->'enum') e WHERE e = _value)
+  THEN
+    _errors := _errors || format('%s: must be one of %s',
+      _path,
+      (SELECT string_agg(e::TEXT, ', ') FROM jsonb_array_elements(_schema->'enum') e));
+  END IF;
+
+  IF _schema ? 'const' AND _schema->'const' != _value
+  THEN
+    _errors := _errors || format('%s: must be %s', _path, _schema->'const');
+  END IF;
+
+  IF _type = 'number'
+  THEN
+    IF _number < (_schema->>'minimum')::NUMERIC
+    THEN
+      _errors := _errors || format('%s: must be at least %s', _path, _schema->'minimum');
+    END IF;
+
+    IF _number > (_schema->>'maximum')::NUMERIC
+    THEN
+      _errors := _errors || format('%s: must be at most %s', _path, _schema->'maximum');
+    END IF;
+
+    IF _number <= (_schema->>'exclusiveMinimum')::NUMERIC
+    THEN
+      _errors := _errors || format('%s: must be greater than %s',
+        _path, _schema->'exclusiveMinimum');
+    END IF;
+
+    IF _number >= (_schema->>'exclusiveMaximum')::NUMERIC
+    THEN
+      _errors := _errors || format('%s: must be less than %s',
+        _path, _schema->'exclusiveMaximum');
+    END IF;
+  END IF;
+
+  IF _type = 'string'
+  THEN
+    IF length(_text) < (_schema->>'minLength')::INT
+    THEN
+      _errors := _errors || format('%s: must be at least %s characters',
+        _path, _schema->'minLength');
+    END IF;
+
+    IF length(_text) > (_schema->>'maxLength')::INT
+    THEN
+      _errors := _errors || format('%s: must be at most %s characters',
+        _path, _schema->'maxLength');
+    END IF;
+
+    IF _schema ? 'pattern' AND NOT _text ~ (_schema->>'pattern')
+    THEN
+      _errors := _errors || format('%s: must match %s', _path, _schema->'pattern');
+    END IF;
+
+    IF _schema ? 'format'
+    THEN
+      BEGIN
+        CASE _schema->>'format'
+          WHEN 'date' THEN
+            IF _text !~ '^\d{4}-\d{2}-\d{2}$' THEN RAISE invalid_datetime_format; END IF;
+            PERFORM _text::DATE;
+          WHEN 'date-time' THEN
+            IF _text !~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}' THEN RAISE invalid_datetime_format; END IF;
+            PERFORM _text::TIMESTAMPTZ;
+          WHEN 'time' THEN
+            IF _text !~ '^\d{2}:\d{2}' THEN RAISE invalid_datetime_format; END IF;
+            PERFORM _text::TIMETZ;
+          WHEN 'uuid' THEN
+            PERFORM _text::UUID;
+          WHEN 'interval' THEN
+            PERFORM _text::INTERVAL;
+        END CASE;
+      EXCEPTION WHEN data_exception THEN
+        _errors := _errors || format('%s: not a valid %s', _path, _schema->>'format');
+      END;
+    END IF;
+  END IF;
+
+  IF _type = 'object'
+  THEN
+    FOR _key IN
+      SELECT jsonb_array_elements_text(_schema->'required')
+    LOOP
+      IF NOT _value ? _key
+      THEN
+        _errors := _errors || format('%s: missing required property "%s"', _path, _key);
+      END IF;
+    END LOOP;
+
+    FOR _key, _item IN SELECT * FROM jsonb_each(_value)
+    LOOP
+      IF _schema->'properties' ? _key
+      THEN
+        _errors := _errors || flow.json_schema_errors(
+          _schema->'properties'->_key, _item, _path || '.' || _key);
+      ELSEIF _schema ? 'additionalProperties'
+      THEN
+        IF _schema->'additionalProperties' = 'false'
+        THEN
+          _errors := _errors || format('%s: unknown property "%s"', _path, _key);
+        ELSE
+          _errors := _errors || flow.json_schema_errors(
+            _schema->'additionalProperties', _item, _path || '.' || _key);
+        END IF;
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF _type = 'array'
+  THEN
+    IF jsonb_array_length(_value) < (_schema->>'minItems')::INT
+    THEN
+      _errors := _errors || format('%s: must have at least %s items',
+        _path, _schema->'minItems');
+    END IF;
+
+    IF jsonb_array_length(_value) > (_schema->>'maxItems')::INT
+    THEN
+      _errors := _errors || format('%s: must have at most %s items',
+        _path, _schema->'maxItems');
+    END IF;
+
+    IF (_schema->>'uniqueItems')::BOOL
+      AND (SELECT count(DISTINCT e) FROM jsonb_array_elements(_value) e)
+        < jsonb_array_length(_value)
+    THEN
+      _errors := _errors || format('%s: items must be unique', _path);
+    END IF;
+
+    IF _schema ? 'items'
+    THEN
+      FOR _i IN 0 .. jsonb_array_length(_value) - 1
+      LOOP
+        _errors := _errors || flow.json_schema_errors(
+          _schema->'items', _value->_i, format('%s[%s]', _path, _i));
+      END LOOP;
+    END IF;
+  END IF;
+
+  RETURN _errors;
+END;
+$$ LANGUAGE PLPGSQL IMMUTABLE;
+
+
+/* Raises an error listing every problem when _arguments don't match _flow's
+ * argument schema.  Does nothing when the flow has no schema.  NULL
+ * arguments are checked as {}.
+ */
+CREATE OR REPLACE FUNCTION flow.validate_arguments(
+  _flow TEXT,
+  _arguments JSONB) RETURNS VOID AS
+$$
+DECLARE
+  _schema JSONB;
+  _errors TEXT[];
+BEGIN
+  SELECT argument_schema INTO _schema
+  FROM flow.flow_configuration
+  WHERE flow = _flow;
+
+  IF _schema IS NULL
+  THEN
+    RETURN;
+  END IF;
+
+  _errors := flow.json_schema_errors(_schema, COALESCE(_arguments, '{}'));
+
+  IF cardinality(_errors) > 0
+  THEN
+    RAISE EXCEPTION 'Invalid arguments for flow %: %',
+      _flow, array_to_string(_errors, '; ')
+    USING
+      ERRCODE = 'invalid_parameter_value',
+      DETAIL = array_to_string(_errors, E'\n');
+  END IF;
+END;
+$$ LANGUAGE PLPGSQL STABLE;
+
+
+/* the installed version: keep this the last statement in the file.
+ * dist/build.sh reads the version from this line.
+ */
+UPDATE flow.control SET version = '2.0';

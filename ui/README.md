@@ -116,6 +116,14 @@ is named `demo.<name>`, and each flow is configured by its own procedure,
 `demo.configure_<name>()`. A flow's page shows that configuration procedure
 and the source of every node and step routine (**Code** panel).
 
+Every demo flow except the two child flows (`demo.stress_subflow_child` and
+`demo.tenant_sync`, whose arguments come from their parent) has an
+[argument schema](../README.md#argument-schemas) listing its arguments, with
+defaults, ranges and descriptions. **Run** shows them as a form next to the
+JSON, and unknown or out-of-range arguments are rejected before the run
+starts. The schemas use `"additionalProperties": false`, so a misspelt
+argument is an error rather than silently ignored.
+
 Installing merges the demo targets into the async configuration, keeping the
 existing ones:
 
@@ -287,7 +295,7 @@ is open. On a large task history they can compete with the orchestrator:
 Install the libraries as usual (as the owner role), then the API schema:
 
 ```sh
-psql -d flowdb -f async/async.sql -f async/async_server.sql -f async/async_ui.sql
+psql -d flowdb -f async/async_upgrade.sql -f async/async.sql -f async/async_server.sql -f async/async_ui.sql
 psql -d flowdb -f flow/flow.sql   -f flow/flow_server.sql   -f flow/flow_ui.sql
 psql -d flowdb -v ON_ERROR_STOP=1 -f sql/pgflow_api.sql
 psql -d flowdb -c "ALTER ROLE pgflow_authenticator PASSWORD '…'"
