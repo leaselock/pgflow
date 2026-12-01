@@ -83,7 +83,10 @@ Default credentials are for development only: superuser `postgres`/`postgres`,
   `up` reports `service "installer" didn't complete successfully`, the
   reason is in `docker compose logs installer`. After changing the
   libraries, re-apply them with `docker compose run --rm installer --upgrade`
-  (the scripts upgrade in place). `docker compose down -v` still rebuilds
+  (the scripts upgrade in place). This is safe with work in flight: a live
+  orchestrator is paused while the scripts run and resumed afterwards, even if
+  they fail, so running tasks and flows carry on. One you paused yourself
+  stays paused. `docker compose down -v` still rebuilds
   from scratch, deleting all data.
 * **Data directory:** Postgres 18+ images keep data in
   `/var/lib/postgresql/<major>/docker`, so the `pgsql` volume is mounted at

@@ -11,6 +11,11 @@
 # `docker compose up -d` again.  No need to delete the volume.
 #
 #   docker compose run --rm installer --upgrade    # after library changes
+#
+# --upgrade is safe with the stack running: a live orchestrator is paused
+# while the scripts replace its functions and views, then put back the way
+# it was.  (Restarting it instead would fail its running tasks and cancel
+# open flows; replacing views under a working orchestrator can deadlock.)
 
 set -uo pipefail
 
@@ -29,6 +34,47 @@ fail() {
 
 run() { psql -X -q -v ON_ERROR_STOP=1 "$@"; }
 query() { psql -X -qAt -v ON_ERROR_STOP=1 -c "$1"; }
+
+# --- orchestrator pause (while library scripts run) ------------------------
+# The scripts replace views and functions the orchestrator uses every cycle.
+# A paused orchestrator skips its work (async.cycle), so it holds no locks on
+# them; running tasks simply wait to be reaped until it resumes.
+PAUSED_BY_US=false
+
+restore_orchestrator() {
+  $PAUSED_BY_US || return 0
+  if query "UPDATE async.control SET paused = false" >/dev/null; then
+    say "orchestrator resumed"
+  else
+    echo "pgflow install: WARNING: could not resume the orchestrator; run: UPDATE async.control SET paused = false" >&2
+  fi
+}
+trap restore_orchestrator EXIT
+
+pause_orchestrator() {
+  local pid since i
+  [ "$(query "SELECT to_regclass('async.control') IS NOT NULL")" = t ] || return 0
+  pid=$(query "SELECT c.pid FROM async.control c JOIN pg_stat_activity a ON a.pid = c.pid")
+  [ -n "$pid" ] || return 0
+  if [ "$(query "SELECT paused FROM async.control")" = t ]; then
+    say "orchestrator (pid $pid) is already paused; leaving it paused"
+    return 0
+  fi
+
+  say "pausing the orchestrator (pid $pid) while the library scripts run"
+  query "UPDATE async.control SET paused = true" >/dev/null || fail "could not pause the orchestrator"
+  PAUSED_BY_US=true
+
+  # Wait for a cycle that began after the pause committed: from then on it
+  # skips the work that touches the objects being replaced.
+  since=$(query "SELECT clock_timestamp()")
+  for i in $(seq 1 300); do
+    [ "$(query "SELECT count(*) FROM pg_stat_activity WHERE pid = $pid AND (xact_start IS NULL OR xact_start > '$since')")" = 1 ] && return 0
+    [ "$(query "SELECT count(*) FROM pg_stat_activity WHERE pid = $pid")" = 0 ] && return 0
+    sleep 0.1
+  done
+  fail "the orchestrator (pid $pid) did not pause within 30 seconds"
+}
 
 # --- 1. source tree --------------------------------------------------------
 # Check every mount for the files it should hold before touching the
@@ -66,6 +112,10 @@ if $installed && ! $UPGRADE; then
   say "already installed in '$DB' (run 'docker compose run --rm installer --upgrade' to re-apply the library scripts)"
 else
   $installed && say "upgrading '$DB'" || say "installing into '$DB'"
+  pause_orchestrator
+  # If a lock cycle still forms (e.g. with maintenance), make this session the
+  # one that detects it and is cancelled, not the orchestrator.
+  export PGOPTIONS="${PGOPTIONS:-} -c deadlock_timeout=100ms"
   for f in \
     /pgflow/async/async.sql \
     /pgflow/async/async_server.sql \
@@ -80,6 +130,8 @@ else
     run -o /dev/null -c "SET client_min_messages = warning" -f "$f" || fail "$f failed (error above)"
   done
 fi
+# (a paused orchestrator is resumed by the EXIT trap, after the demo code,
+# which replaces demo.callback_pump(), another loop routine)
 
 # --- 3. configuration ------------------------------------------------------
 # Kept in sync with PGFLOW_AUTH_PASSWORD on every run, so changing it in
