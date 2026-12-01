@@ -26,7 +26,7 @@ browser ──> nginx (web/ + /api proxy) ──> PostgREST ──> pgflow_api �
 | Dashboard | orchestrator status, task/flow counters, 60‑minute throughput, busy workers, recent runs | pause / resume orchestrator | start / stop orchestrator |
 | Flow runs | filterable list, run detail with a live DAG (status‑colored), node and step tables, errors, child flows, library graphviz source | run a flow (arguments, priority, node subset), cancel, re‑run, restart from a node, set flow/step priority | |
 | Flows | configured flows, dependency graph, node settings, recent runs | run | create / edit flow configuration (JSON with live graph preview, validation and cycle check) |
-| Tasks | filter by state, failed, target, flow, query text, source; task detail | finish / fail / cancel tasks (bulk), restart standalone tasks | push ad‑hoc tasks |
+| Tasks | filter by state, failed, target, flow, query text, source; async's internal plumbing tasks (`async.self`) hidden unless "show internal" is ticked; task detail | finish / fail / cancel tasks (bulk), restart standalone tasks | push ad‑hoc tasks |
 | Targets & pools | targets with load stats, pool usage, workers, orchestrator settings | | edit the async configuration (control, targets, pools), test target connections, toggle debug log |
 | Server log | live tail with filter (`async.tail_once`) | | |
 

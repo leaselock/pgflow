@@ -1400,7 +1400,15 @@ async function pageTasks(query) {
   const limit = 100;
   let offset = 0;
   let targets = [];
-  try { targets = (await api.get('targets', { select: 'target', order: 'target' })).map(t => t.target); } catch { /* ignore */ }
+  /* async's internal target (control.self_target, normally async.self) carries
+     plumbing tasks such as async.finish deliveries to the orchestrator; they
+     are hidden unless "show internal" is ticked or that target is chosen */
+  let selfTarget = null;
+  try {
+    const rows = await api.get('targets', { select: 'target,is_self_target', order: 'target' });
+    targets = rows.map(t => t.target);
+    selfTarget = (rows.find(t => t.is_self_target) || {}).target || null;
+  } catch { /* ignore */ }
   const selected = new Set();
 
   /* fit layout: filters and pager fixed, the grid scrolls inside the panel */
@@ -1410,7 +1418,8 @@ async function pageTasks(query) {
       <div class="filters">
         <label>State <select id="f-state"><option value="">any</option>${['READY', 'RUNNING', 'YIELDED', 'FINISHED'].map(s => `<option ${q.get('state') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
         <label><input type="checkbox" id="f-failed" ${q.get('failed') === '1' ? 'checked' : ''}> failed only</label>
-        <label>Target <select id="f-target"><option value="">any</option>${targets.map(t => `<option ${q.get('target') === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+        <label>Target <select id="f-target"><option value="">any</option>${targets.map(t => `<option value="${esc(t)}" ${q.get('target') === t ? 'selected' : ''}>${esc(t)}${t === selfTarget ? ' (internal)' : ''}</option>`).join('')}</select></label>
+        ${selfTarget ? `<label title="Tasks on ${esc(selfTarget)}: async plumbing, such as delivering finish events to the orchestrator"><input type="checkbox" id="f-internal" ${q.get('internal') === '1' ? 'checked' : ''}> show internal</label>` : ''}
         <label>Flow ID <input id="f-flow" type="number" style="width:100px" value="${esc(q.get('flow_id') || '')}"></label>
         <label>Query contains <input id="f-q" style="width:180px" value="${esc(q.get('q') || '')}"></label>
         <label>Source <input id="f-src" style="width:140px" value="${esc(q.get('source') || '')}"></label>
@@ -1425,6 +1434,7 @@ async function pageTasks(query) {
     if ($('#f-state').value) p.set('state', $('#f-state').value);
     if ($('#f-failed').checked) p.set('failed', '1');
     if ($('#f-target').value) p.set('target', $('#f-target').value);
+    if ($('#f-internal') && $('#f-internal').checked) p.set('internal', '1');
     if ($('#f-flow').value) p.set('flow_id', $('#f-flow').value);
     if ($('#f-q').value) p.set('q', $('#f-q').value);
     if ($('#f-src').value) p.set('source', $('#f-src').value);
@@ -1472,6 +1482,7 @@ async function pageTasks(query) {
     if (q.get('state')) params.state = 'eq.' + q.get('state');
     if (q.get('failed') === '1') params.failed = 'is.true';
     if (q.get('target')) params.target = 'eq.' + q.get('target');
+    else if (selfTarget && q.get('internal') !== '1') params.target = 'neq.' + selfTarget;
     if (q.get('flow_id')) params.flow_id = 'eq.' + q.get('flow_id');
     if (q.get('q')) params.query = `ilike.*${q.get('q')}*`;
     if (q.get('source')) params.source = `ilike.*${q.get('source')}*`;
