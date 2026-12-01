@@ -20,6 +20,15 @@
   --series-1: #257de0;
   --critical: #dc3c3d;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --hl-kw: #7c3aed;
+  --hl-type: #0e7490;
+  --hl-fn: #1d4ed8;
+  --hl-str: #0a7d33;
+  --hl-num: #b45309;
+  --hl-com: #6b717a;
+  --hl-dq: #be185d;
+  --hl-ident: #374151;
+  --hl-key: #1d4ed8;
   --radius: 8px;
   color-scheme: light;
 }
@@ -44,6 +53,15 @@
     --mute-bg: #2a2c30;
     --series-1: #338ced;
     --critical: #dc3c3d;
+    --hl-kw: #c4a5ff;
+    --hl-type: #67d4e6;
+    --hl-fn: #8ab4ff;
+    --hl-str: #7ee093;
+    --hl-num: #f5b971;
+    --hl-com: #8b929a;
+    --hl-dq: #f472b6;
+    --hl-ident: #d1d5db;
+    --hl-key: #8ab4ff;
     color-scheme: dark;
   }
 }
@@ -297,6 +315,16 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top
 /* flow page code viewer */
 .code-meta { font-size: 12px; margin-bottom: 6px; }
 pre.code-src { max-height: 560px; white-space: pre; word-break: normal; tab-size: 2; }
+/* Code panel highlighting (PL/pgSQL, SQL, JSON) */
+.hl-kw { color: var(--hl-kw); font-weight: 600; }
+.hl-type { color: var(--hl-type); }
+.hl-fn { color: var(--hl-fn); }
+.hl-str { color: var(--hl-str); }
+.hl-num, .hl-param { color: var(--hl-num); }
+.hl-com { color: var(--hl-com); font-style: italic; }
+.hl-dq { color: var(--hl-dq); font-weight: 600; }
+.hl-ident { color: var(--hl-ident); }
+.hl-key { color: var(--hl-key); }
 #code-sel { max-width: 70%; }
 
 @media (min-width: 1000px) and (min-height: 560px) {

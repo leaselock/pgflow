@@ -1375,6 +1375,94 @@ function configGraphData(cfg) {
   return { nodes, edges };
 }
 
+/* ---------- syntax highlighting for the Code panel (no library: a small
+   tokenizer for PL/pgSQL / SQL, and one for JSON).  Returns HTML. */
+
+const SQL_KEYWORDS = new Set(`
+  select from where and or not null is in as on join left right full inner outer cross lateral
+  union intersect except all distinct group by order having limit offset fetch first next rows only
+  insert into values update set delete returning with recursive case when then else end
+  create replace function procedure returns return language declare begin if elsif elseif
+  loop for foreach while exit continue array slice reverse raise exception notice warning info
+  debug log perform execute using strict found call commit rollback do true false between like
+  ilike similar exists any some cast asc desc nulls last over partition window filter conflict
+  nothing default security definer invoker stable immutable volatile parallel safe unsafe
+  restricted cost setof table out inout variadic constant alias type rowtype record sqlstate
+  sqlerrm get diagnostics row_count open close cursor assert lock skip locked nowait share key
+  new old trigger each statement before after instead of temp temporary truncate analyze vacuum
+  grant revoke to view materialized index unique primary foreign references check constraint
+  drop alter add column schema extension cascade restrict exists collate at zone interval
+  current_date current_timestamp current_user session_user localtime localtimestamp
+  coalesce nullif greatest least query format stacked context hint detail errcode message
+  `.trim().split(/\s+/));
+
+const SQL_TYPES = new Set(`
+  int integer bigint smallint int2 int4 int8 serial bigserial smallserial text varchar char
+  character varying bool boolean numeric decimal real float4 float8 double precision money
+  json jsonb date time timestamp timestamptz uuid bytea void oid regclass regproc regprocedure
+  regtype regnamespace regrole xid xid8 tsvector tsquery inet cidr macaddr point anyelement
+  anyarray anycompatible pg_snapshot name refcursor bit
+  `.trim().split(/\s+/));
+
+function highlightSql(src) {
+  const re = /(--[^\n]*|\/\*[\s\S]*?\*\/)|(\$[A-Za-z_]\w*\$|\$\$)|([Ee]?'(?:[^']|'')*'?)|("(?:[^"]|"")*"?)|(\$\d+)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][\w$]*)(?=(\s*\()?)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(src)) !== null) {
+    out += esc(src.slice(last, m.index));
+    const tok = m[0];
+    let cls = null;
+    if (m[1]) cls = 'hl-com';
+    else if (m[2]) cls = 'hl-dq';
+    else if (m[3]) cls = 'hl-str';
+    else if (m[4]) cls = 'hl-ident';
+    else if (m[5]) cls = 'hl-param';
+    else if (m[6]) cls = 'hl-num';
+    else if (m[7]) {
+      const w = tok.toLowerCase();
+      const prev = src.slice(Math.max(0, m.index - 1), m.index);
+      if (prev === '.') cls = m[8] ? 'hl-fn' : null;          /* schema.name: only calls */
+      else if (SQL_TYPES.has(w)) cls = 'hl-type';
+      else if (SQL_KEYWORDS.has(w)) cls = 'hl-kw';
+      else if (m[8]) cls = 'hl-fn';
+    }
+    out += cls ? `<span class="${cls}">${esc(tok)}</span>` : esc(tok);
+    last = re.lastIndex;
+  }
+  return out + esc(src.slice(last));
+}
+
+function highlightJson(src) {
+  const re = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(src)) !== null) {
+    out += esc(src.slice(last, m.index));
+    if (m[1]) out += `<span class="${m[2] ? 'hl-key' : 'hl-str'}">${esc(m[1])}</span>${m[2] ? esc(m[2]) : ''}`;
+    else if (m[3]) out += `<span class="hl-kw">${m[3]}</span>`;
+    else out += `<span class="hl-num">${m[4]}</span>`;
+    last = re.lastIndex;
+  }
+  return out + esc(src.slice(last));
+}
+
+/* An empty routine: configure_callback() gives the task an empty query
+   string, which runs nothing and finishes.  (Not a NULL query: that's a
+   queue mode task, waiting for get_tasks().) */
+const noRoutine = (who, staticSteps) => `<span class="muted" title="The routine is empty (''): ${who === 'the node' ? 'the node task gets' : 'its step tasks get'} an empty query, which runs nothing and finishes.${who === 'the node' && staticSteps ? ` The node only wraps its ${staticSteps} static step${staticSteps === 1 ? '' : 's'}, which do the work.` : ''}">none</span>`;
+
+/* what the Code panel says when a routine's source wasn't found */
+function codeNotFound(c) {
+  const lines = [`-- ${c.routine}: not found in the orchestrator's database`];
+  const targets = c.targets || [];
+  const errors = c.lookup_errors || {};
+  for (const t of targets) {
+    lines.push(errors[t]
+      ? `--   target ${t}: couldn't be searched (${errors[t]})`
+      : `--   target ${t}: searched, not found`);
+  }
+  if (!targets.length) lines.push('--   (no target to search: it runs in the orchestrator\'s database)');
+  return lines.join('\n');
+}
+
 async function pageFlow(name) {
   let cfg;
   try { cfg = await api.rpcGet('flow_config', { _flow: name }); } catch (e) { app().innerHTML = head(name) + errorBox(e); return; }
@@ -1409,29 +1497,55 @@ async function pageFlow(name) {
 
   /* code: configuration JSON, the routine(s) that configure the flow, and
      the node / step routines its tasks call */
-  let code = [];
-  try { code = await api.rpcGet('flow_code', { _flow: name }) || []; } catch (e) { toast(e.message, true); }
-  const entries = [{ label: 'Configuration JSON', meta: 'as stored; the shape accepted by flow.configure_flow()', src: json(cfg) },
+  /* started together; the routines can take a moment (they may be looked up
+     on the targets), so the Code panel and the routine links fill in when
+     they arrive instead of holding up the page */
+  const codeP = api.rpcGet('flow_code', { _flow: name }).then(c => c || []).catch(e => { toast(e.message, true); return []; });
+  const nodesP = api.get('flow_config_nodes', { flow: 'eq.' + name, order: 'node' });
+  const runsP = api.get('flow_runs', { flow: 'eq.' + name, order: 'flow_id.desc', limit: 10, select: 'flow_id,status,created,run_time' });
+  const cfgEntry = { label: 'Configuration JSON', meta: 'as stored; the shape accepted by flow.configure_flow()', src: json(cfg), lang: 'json' };
+  let entries = [cfgEntry];
+  const codeEntries = code => [cfgEntry,
     ...code.map(c => ({
       label: `${c.role}: ${c.routine}`,
-      meta: c.role === 'configuration' ? 'configures this flow (calls flow.configure_flow)'
+      meta: (c.role === 'configuration' ? 'configures this flow (calls flow.configure_flow)'
         : c.role === 'concurrency group' ? 'concurrency_group_routine: picks the concurrency pool for each node\'s tasks'
         /* other entries name the nodes that call the routine */
         : !c.nodes || !c.nodes.length ? c.role
-        : `${c.role} for ${c.nodes.length > 4 ? `${c.nodes.length} nodes` : c.nodes.join(', ')}`,
-      src: c.source || `-- ${c.routine} does not exist in this database`,
+        : `${c.role} for ${c.nodes.length > 4 ? `${c.nodes.length} nodes` : c.nodes.join(', ')}`)
+        + (c.found_on && c.found_on !== 'orchestrator' ? ` · source from target ${c.found_on}` : ''),
+      /* the source is fetched when the routine is first shown */
+      src: undefined,
       c,
     }))];
-  $('#code-sel').innerHTML = entries.map((e, i) => `<option value="${i}">${esc(e.label)}</option>`).join('');
+  const loadSource = (e) => {
+    e.src = '-- loading…';
+    api.rpcGet('routine_source', { _flow: name, _routine: e.c.name || e.c.routine })
+      .then(r => {
+        e.src = r.source || codeNotFound({ ...e.c, ...r });
+        if (r.routine) e.label = `${e.c.role}: ${r.routine}`;
+        if (r.found_on && r.found_on !== 'orchestrator' && !e.meta.includes('source from')) e.meta += ` · source from target ${r.found_on}`;
+      })
+      .catch(err => { e.src = `-- ${err.message}`; })
+      .finally(() => {
+        const i = entries.indexOf(e);
+        if (i >= 0) {
+          $('#code-sel').options[i].textContent = e.label;
+          if ($('#code-sel').value === String(i)) showCode(i);
+        }
+      });
+  };
+  const fillCodeSel = () => { $('#code-sel').innerHTML = entries.map((e, i) => `<option value="${i}">${esc(e.label)}</option>`).join(''); };
+  fillCodeSel();
   const showCode = i => {
+    if (entries[i].src === undefined) loadSource(entries[i]);
     $('#code-sel').value = String(i);
     $('#code-meta').textContent = entries[i].meta;
-    $('#code-src').textContent = entries[i].src;
+    $('#code-src').innerHTML = entries[i].lang === 'json' ? highlightJson(entries[i].src) : highlightSql(entries[i].src);
     $('#code-src').scrollTop = 0;
   };
   $('#code-sel').onchange = () => showCode(Number($('#code-sel').value));
-  const cfgIdx = entries.findIndex(e => e.c && e.c.role === 'configuration');
-  showCode(cfgIdx > 0 ? cfgIdx : 0);
+  showCode(0);
   /* index of the routine a node / step of a node calls */
   const codeFor = (node, kind) => entries.findIndex(e => e.c && e.c.nodes && e.c.nodes.includes(node) && e.c.role.includes(kind));
   const codeLink = (label, node, kind) => {
@@ -1446,13 +1560,16 @@ async function pageFlow(name) {
   $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
   draw();
 
-  const nodes = await api.get('flow_config_nodes', { flow: 'eq.' + name, order: 'node' });
+  const nodes = await nodesP;
   $('#n-nodes').textContent = nodes.length;
+  const renderNodes = () => {
   $('#nodes').innerHTML = table(nodes, [
     { key: 'node', label: 'Node', render: r => `<b>${esc(r.node)}</b>` },
     { key: 'target', label: 'Target' },
-    { label: 'Routine', cls: 'mono', render: r => r.empty ? '' : codeLink(r.node_routine || r.routine || r.node, r.node, 'node') },
-    { label: 'Step routine', cls: 'mono', render: r => { const s = r.step_routine || (r.static_steps ? (r.routine || r.node) : ''); return s ? codeLink(s, r.node, 'step') : ''; } },
+    /* the routine is picked as pgflow does (the first one set, '' included);
+       '' means the node, or its steps, run nothing themselves */
+    { label: 'Routine', cls: 'mono', render: r => { if (r.empty) return ''; const s = r.node_routine ?? r.routine ?? r.node; return s === '' ? noRoutine('the node', r.static_steps) : codeLink(s, r.node, 'node'); } },
+    { label: 'Step routine', cls: 'mono', render: r => { const s = r.step_routine ?? (r.static_steps ? (r.routine ?? r.node) : null); return s === '' ? noRoutine('its steps') : s ? codeLink(s, r.node, 'step') : ''; } },
     { key: 'static_steps', label: 'Static steps', cls: 'num' },
     { label: 'Options', render: r => [r.empty && 'empty', r.synchronous && 'synchronous', !r.all_steps_must_complete && 'steps may fail', r.steps_to_flow && `steps→${r.steps_to_flow}`, r.priority !== null && `priority ${r.priority}`, r.track_yielded && r.track_yielded !== 'steps' && `track yielded: ${r.track_yielded}`].filter(Boolean).map(esc).join(', ') },
     { label: 'Timeouts', render: r => [r.node_timeout && `node ${r.node_timeout}`, r.step_timeout && `step ${r.step_timeout}`].filter(Boolean).map(esc).join(', ') },
@@ -1462,9 +1579,19 @@ async function pageFlow(name) {
     showCode(Number(a.dataset.code));
     $('#code-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   });
+  };
+  renderNodes();
+  codeP.then(code => {
+    entries = codeEntries(code);
+    fillCodeSel();
+    const cfgIdx = entries.findIndex(e => e.c && e.c.role === 'configuration');
+    if ($('#code-sel').value === '0') showCode(cfgIdx > 0 ? cfgIdx : 0);
+    renderNodes();
+    highlight();
+  });
   const highlight =() => $$('#nodes tbody tr').forEach(tr => { tr.style.outline = tr.dataset.key === selected ? '2px solid var(--accent)' : ''; });
 
-  const runs = await api.get('flow_runs', { flow: 'eq.' + name, order: 'flow_id.desc', limit: 10, select: 'flow_id,status,created,run_time' });
+  const runs = await runsP;
   $('#runs').innerHTML = table(runs, [
     { label: 'ID', render: r => `<a href="#/runs/${r.flow_id}">#${r.flow_id}</a>` },
     { label: 'Status', render: r => badge(r.status) },

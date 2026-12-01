@@ -1160,48 +1160,97 @@ $$ LANGUAGE SQL STABLE SECURITY DEFINER;
  * Only routines tied to the flow are exposed.  Routines that are referenced
  * but do not exist come back with a NULL source.
  */
+/* The routines a flow's nodes and steps call: name, kind, node, and the
+ * node's target.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.flow_routine_refs(_flow TEXT)
+  RETURNS TABLE (routine TEXT, kind TEXT, node TEXT, target TEXT) AS
+$$
+  SELECT DISTINCT q.routine, q.kind, q.node, n.target
+  FROM flow.flow_node fn
+  JOIN flow.node n USING (node)
+  CROSS JOIN LATERAL (VALUES
+    (CASE WHEN NOT n.empty THEN COALESCE(n.node_routine, n.routine, n.node) END,
+      'node routine', n.node),
+    (CASE
+      WHEN n.step_routine IS NOT NULL
+        OR (n.node_routine IS NOT NULL AND n.routine IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM flow.step s WHERE s.node = n.node)
+      THEN COALESCE(n.step_routine, n.routine, n.node)
+    END, 'step routine', n.node)
+  ) q(routine, kind, node)
+  /* an empty routine is pgflow's "no work here": configure_callback() turns
+   * it into an empty query (the node, or its steps, run nothing themselves) */
+  WHERE fn.flow = _flow AND q.routine IS NOT NULL AND q.routine <> ''
+  UNION ALL
+  SELECT c.concurrency_group_routine, 'concurrency group', NULL, NULL
+  FROM flow.flow_configuration c
+  WHERE c.flow = _flow AND c.concurrency_group_routine IS NOT NULL;
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
+
+/* A routine by name, as it would resolve when called here: schema.name, or
+ * a name on the search path.  Also accepts a full signature.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.find_routine(_routine TEXT)
+  RETURNS REGPROCEDURE AS
+$$
+  /* each case on its own, so the pg_proc name index is used (a CASE in the
+   * WHERE clause scanned every function) */
+  SELECT COALESCE(
+    CASE WHEN strpos(_routine, '(') > 0 THEN to_regprocedure(_routine) END,
+    (
+      SELECT p.oid::REGPROCEDURE
+      FROM pg_proc p
+      WHERE
+        strpos(_routine, '(') = 0 AND strpos(_routine, '.') > 0
+        AND p.proname = split_part(_routine, '.', 2)
+        AND p.pronamespace = to_regnamespace(split_part(_routine, '.', 1))
+        AND p.prokind IN ('f', 'p')
+      LIMIT 1
+    ),
+    (
+      SELECT p.oid::REGPROCEDURE
+      FROM pg_proc p
+      WHERE
+        strpos(_routine, '(') = 0 AND strpos(_routine, '.') = 0
+        AND p.proname = _routine
+        AND p.prokind IN ('f', 'p')
+        AND pg_function_is_visible(p.oid)
+      LIMIT 1
+    ));
+$$ LANGUAGE SQL STABLE;
+
+/* The routines of a flow, for the console's Code panel: the routines that
+ * configure it, its node and step routines, and its concurrency group
+ * routine.  No source: routine_source() fetches one when it's wanted, since
+ * finding it may mean connecting to the targets.  "routine" is the
+ * signature when the routine is in this database, else the name; "targets"
+ * are where its nodes run.
+ */
 CREATE OR REPLACE FUNCTION pgflow_api.flow_code(_flow TEXT)
   RETURNS JSONB AS
 $$
-  WITH refs AS
-  (
-    SELECT DISTINCT q.routine, q.kind, q.node
-    FROM flow.flow_node fn
-    JOIN flow.node n USING (node)
-    CROSS JOIN LATERAL (VALUES
-      (CASE WHEN NOT n.empty THEN COALESCE(n.node_routine, n.routine, n.node) END,
-        'node routine', n.node),
-      (CASE
-        WHEN n.step_routine IS NOT NULL
-          OR (n.node_routine IS NOT NULL AND n.routine IS NOT NULL)
-          OR EXISTS (SELECT 1 FROM flow.step s WHERE s.node = n.node)
-        THEN COALESCE(n.step_routine, n.routine, n.node)
-      END, 'step routine', n.node)
-    ) q(routine, kind, node)
-    WHERE fn.flow = _flow AND q.routine IS NOT NULL
-    UNION ALL
-    SELECT c.concurrency_group_routine, 'concurrency group', NULL
-    FROM flow.flow_configuration c
-    WHERE c.flow = _flow AND c.concurrency_group_routine IS NOT NULL
-  ),
-  named AS
+  WITH named AS
   (
     SELECT
       r.routine,
       array_agg(DISTINCT r.kind) AS kinds,
-      array_agg(DISTINCT r.node) FILTER (WHERE r.node IS NOT NULL) AS nodes
-    FROM refs r
+      array_agg(DISTINCT r.node) FILTER (WHERE r.node IS NOT NULL) AS nodes,
+      array_agg(DISTINCT r.target) FILTER (WHERE r.target IS NOT NULL) AS targets
+    FROM pgflow_api.flow_routine_refs(_flow) r
     GROUP BY r.routine
   ),
-  resolved AS
+  listed AS
   (
     /* configuration routines, found by their configure_flow() call */
     SELECT
       0 AS sort,
       'configuration' AS role,
       p.oid::regprocedure::TEXT AS routine,
+      p.oid::regprocedure::TEXT AS name,
       NULL::TEXT[] AS nodes,
-      pg_get_functiondef(p.oid) AS source
+      NULL::TEXT[] AS targets,
+      true AS here
     FROM pg_proc p
     WHERE
       p.prokind IN ('f', 'p')
@@ -1212,32 +1261,107 @@ $$
     SELECT
       CASE WHEN 'node routine' = ANY(n.kinds) THEN 1 ELSE 2 END,
       array_to_string(n.kinds, ', '),
-      COALESCE(p.oid::regprocedure::TEXT, n.routine),
+      COALESCE(f.oid::TEXT, n.routine),
+      n.routine,
       n.nodes,
-      CASE WHEN p.oid IS NOT NULL THEN pg_get_functiondef(p.oid) END
+      n.targets,
+      f.oid IS NOT NULL
     FROM named n
-    LEFT JOIN LATERAL (
-      SELECT p.oid
-      FROM pg_proc p
-      JOIN pg_namespace ns ON ns.oid = p.pronamespace
-      WHERE
-        p.prokind IN ('f', 'p')
-        AND CASE
-          WHEN strpos(n.routine, '.') > 0
-            THEN ns.nspname = split_part(n.routine, '.', 1)
-              AND p.proname = split_part(n.routine, '.', 2)
-          ELSE p.proname = n.routine AND pg_function_is_visible(p.oid)
-        END
-    ) p ON true
+    CROSS JOIN LATERAL (SELECT pgflow_api.find_routine(n.routine) AS oid) f
   )
   SELECT COALESCE(jsonb_agg(jsonb_build_object(
-      'role', r.role,
-      'routine', r.routine,
-      'nodes', to_jsonb(r.nodes),
-      'source', r.source)
-    ORDER BY r.sort, r.routine), '[]'::JSONB)
-  FROM resolved r;
+      'role', l.role,
+      'routine', l.routine,
+      'name', l.name,
+      'nodes', to_jsonb(l.nodes),
+      'targets', to_jsonb(l.targets),
+      'found_on', CASE WHEN l.here THEN 'orchestrator' END)
+    ORDER BY l.sort, l.routine), '[]'::JSONB)
+  FROM listed l;
 $$ LANGUAGE SQL STABLE SECURITY DEFINER;
+
+/* One routine's source, for the Code panel when it's selected.  Looks in
+ * this database first, then on the targets of the flow's nodes that call it
+ * (worked out here, from the flow's configuration), through the connection
+ * string the orchestrator uses for each.  A target that can't be searched
+ * is reported in lookup_errors, not raised.  Returns {routine, source,
+ * found_on, targets, lookup_errors}.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.routine_source(_flow TEXT, _routine TEXT)
+  RETURNS JSONB AS
+$$
+DECLARE
+  _here REGPROCEDURE := pgflow_api.find_routine(_routine);
+  _targets TEXT[];
+  _errors JSONB := '{}';
+  _t RECORD;
+  _cs TEXT;
+  _signature TEXT;
+  _source TEXT;
+BEGIN
+  IF _here IS NOT NULL
+  THEN
+    RETURN jsonb_build_object(
+      'routine', _here::TEXT,
+      'source', pg_get_functiondef(_here),
+      'found_on', 'orchestrator');
+  END IF;
+
+  SELECT array_agg(DISTINCT r.target) INTO _targets
+  FROM pgflow_api.flow_routine_refs(_flow) r
+  WHERE r.routine = _routine AND r.target IS NOT NULL;
+
+  FOR _t IN
+    SELECT tg.target, tg.connection_string
+    FROM async.target tg
+    WHERE tg.target = ANY(COALESCE(_targets, '{}'))
+    ORDER BY tg.target
+  LOOP
+    IF COALESCE(_t.connection_string, '') = ''
+    THEN
+      _errors := _errors || jsonb_build_object(_t.target, 'no connection string: not a database target');
+      CONTINUE;
+    END IF;
+
+    _cs := _t.connection_string ||
+      CASE WHEN _t.connection_string ~ 'connect_timeout' THEN '' ELSE ' connect_timeout=5' END;
+
+    BEGIN
+      SELECT x.signature, x.source INTO _signature, _source
+      FROM dblink(_cs, format($q$
+        SELECT p.oid::regprocedure::TEXT, pg_get_functiondef(p.oid)
+        FROM pg_proc p
+        JOIN pg_namespace ns ON ns.oid = p.pronamespace
+        WHERE
+          p.prokind IN ('f', 'p')
+          AND CASE
+            WHEN strpos(%1$L, '.') > 0
+              THEN ns.nspname = split_part(%1$L, '.', 1)
+                AND p.proname = split_part(%1$L, '.', 2)
+            ELSE p.proname = %1$L AND pg_function_is_visible(p.oid)
+          END
+        LIMIT 1$q$, _routine)) AS x(signature TEXT, source TEXT);
+    EXCEPTION WHEN OTHERS THEN
+      _errors := _errors || jsonb_build_object(_t.target, split_part(SQLERRM, E'\n', 1));
+      CONTINUE;
+    END;
+
+    IF _source IS NOT NULL
+    THEN
+      RETURN jsonb_build_object(
+        'routine', _signature,
+        'source', _source,
+        'found_on', _t.target);
+    END IF;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'routine', _routine,
+    'source', NULL,
+    'targets', to_jsonb(COALESCE(_targets, '{}')),
+    'lookup_errors', _errors);
+END;
+$$ LANGUAGE PLPGSQL STABLE SECURITY DEFINER;
 
 /* new log lines since _after_id (NULL: the last 100 lines) */
 CREATE OR REPLACE FUNCTION pgflow_api.tail_log(
@@ -1872,6 +1996,7 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.flow_graphviz(BIGINT),
   pgflow_api.flow_config(TEXT),
   pgflow_api.flow_code(TEXT),
+  pgflow_api.routine_source(TEXT, TEXT),
   pgflow_api.tail_log(BIGINT, TEXT, INT)
 TO pgflow_viewer;
 
