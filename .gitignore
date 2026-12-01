@@ -1,0 +1,2 @@
+# local docker settings; copy ui/deploy/.env.example to start one
+ui/deploy/.env
