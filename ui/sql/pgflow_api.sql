@@ -457,7 +457,23 @@ CREATE OR REPLACE VIEW pgflow_api.targets AS
      */
     t.target IN (c.self_target, 'SELF') AS is_builtin,
     t.active_workers,
-    COALESCE(r.tasks_pending, 0) AS tasks_pending,
+    /* queued in the target's own pool, from the index async uses to fetch
+     * them; counted up to 10001 ("10,000+"), so a backlog of a million
+     * doesn't mean reading a million rows every 5 seconds
+     */
+    (
+      SELECT count(*)
+      FROM
+      (
+        SELECT 1
+        FROM async.task_running q
+        WHERE
+          async.task_execution_state(q) = 'READY'
+          AND COALESCE(q.source, '') != 'async.finish'
+          AND q.concurrency_pool = t.target
+        LIMIT 10001
+      ) x
+    ) AS tasks_pending,
     COALESCE(r.tasks_running, 0) AS tasks_running,
     COALESCE(r.tasks_yielded, 0) AS tasks_yielded,
     (SELECT count(*) FROM flow.node n WHERE n.target = t.target) AS flow_nodes
@@ -465,29 +481,85 @@ CREATE OR REPLACE VIEW pgflow_api.targets AS
   CROSS JOIN async.control c
   LEFT JOIN
   (
+    /* started tasks: few, but found by reading task_running */
     SELECT
       target,
-      count(*) FILTER (WHERE consumed IS NULL) AS tasks_pending,
       count(*) FILTER (WHERE yielded IS NULL) AS tasks_running,
       count(*) FILTER (WHERE yielded IS NOT NULL) AS tasks_yielded
     FROM async.task_running
+    WHERE consumed IS NOT NULL OR yielded IS NOT NULL
     GROUP BY target
   ) r USING (target);
 
-/* Tasks entered per target in the last day, hour and minute: reads the last
- * day's tasks through the task_id range from first_task_since() (on a busy
- * database, hundreds of thousands of rows, so a second or more).  The
- * console reads it once a minute.
+/* Tasks entered per target with task_id in [_lo, _hi).  Exact for up to
+ * 20000 ids, through the task_id index.  Above that, an estimate: 2000 ids
+ * evenly spaced through the range are looked up, and each target gets its
+ * share of the hits times the size of the range.  Task ids are dense and
+ * rise with time, so that's within a couple of percent, and costs the same
+ * on any size of range; counting exactly read millions of tasks a minute on
+ * a busy database (16 s on dev with a million queued).
  */
-CREATE OR REPLACE VIEW pgflow_api.target_activity AS
+CREATE OR REPLACE FUNCTION pgflow_api.tasks_entered_by_target(_lo BIGINT, _hi BIGINT)
+  RETURNS TABLE (target TEXT, tasks BIGINT) AS
+$$
+DECLARE
+  _span BIGINT := GREATEST(_hi - _lo, 0);
+  _samples INT := 2000;
+BEGIN
+  IF _span <= 20000
+  THEN
+    /* literal bounds, so the planner sees the real (small) range */
+    RETURN QUERY EXECUTE format($q$
+      SELECT t.target, count(*)
+      FROM async.task t
+      WHERE t.task_id >= %s AND t.task_id < %s
+      GROUP BY t.target$q$, _lo, _hi);
+  ELSE
+    RETURN QUERY
+      SELECT t.target, round(count(*) * _span::NUMERIC / _samples)::BIGINT
+      FROM generate_series(0, _samples - 1) g(i)
+      JOIN async.task t ON t.task_id = _lo + (g.i * _span) / _samples
+      GROUP BY t.target;
+  END IF;
+END;
+$$ LANGUAGE PLPGSQL STABLE SECURITY DEFINER;
+
+/* Tasks entered per target in the last day, hour and minute, for the
+ * Targets page (read once a minute).  Large windows are estimates (see
+ * tasks_entered_by_target()).
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.target_activity_counts()
+  RETURNS TABLE (
+    target TEXT,
+    tasks_entered_24h BIGINT,
+    tasks_entered_1h BIGINT,
+    tasks_entered_1m BIGINT) AS
+$$
+  WITH n AS
+  (
+    SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END AS next_id
+    FROM async.task_task_id_seq
+  ),
+  w AS
+  (
+    SELECT w.k, async.first_task_since(now() - w.span) AS lo
+    FROM (VALUES
+      (1, '1 day'::INTERVAL), (2, '1 hour'::INTERVAL), (3, '1 minute'::INTERVAL)) w(k, span)
+  )
   SELECT
-    target,
-    count(*) AS tasks_entered_24h,
-    count(*) FILTER (WHERE entered >= now() - '1 hour'::INTERVAL) AS tasks_entered_1h,
-    count(*) FILTER (WHERE entered >= now() - '1 minute'::INTERVAL) AS tasks_entered_1m
-  FROM async.task
-  WHERE task_id >= pgflow_api.first_task_since(now() - '1 day'::INTERVAL)
-  GROUP BY target;
+    e.target,
+    COALESCE(sum(e.tasks) FILTER (WHERE w.k = 1), 0)::BIGINT,
+    COALESCE(sum(e.tasks) FILTER (WHERE w.k = 2), 0)::BIGINT,
+    COALESCE(sum(e.tasks) FILTER (WHERE w.k = 3), 0)::BIGINT
+  FROM w
+  CROSS JOIN n
+  CROSS JOIN LATERAL pgflow_api.tasks_entered_by_target(w.lo, n.next_id) e
+  GROUP BY e.target;
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
+
+CREATE OR REPLACE VIEW pgflow_api.target_activity AS
+  SELECT target, tasks_entered_24h, tasks_entered_1h, tasks_entered_1m
+  FROM pgflow_api.target_activity_counts();
 
 CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
   SELECT
@@ -497,13 +569,19 @@ CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
     EXISTS (
       SELECT 1 FROM async.target t WHERE t.target = cp.concurrency_pool)
       AS is_target_pool,
+    /* from the index async uses to fetch them, up to 10001 (see targets) */
     (
       SELECT count(*)
-      FROM async.task_running r
-      WHERE
-        r.concurrency_pool = cp.concurrency_pool
-        AND r.consumed IS NULL
-        AND r.yielded IS NULL
+      FROM
+      (
+        SELECT 1
+        FROM async.task_running r
+        WHERE
+          async.task_execution_state(r) = 'READY'
+          AND COALESCE(r.source, '') != 'async.finish'
+          AND r.concurrency_pool = cp.concurrency_pool
+        LIMIT 10001
+      ) x
     ) AS pending_tasks
   FROM async.concurrency_pool cp
   LEFT JOIN async.concurrency_pool_tracker cpt USING (concurrency_pool);
@@ -722,17 +800,23 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
     (SELECT count(*) FROM async.target) AS targets,
     h.tasks_processed_1h,
     h.tasks_failed_1h,
+    /* queued: from the index async uses to fetch them, up to 100001
+     * ("100,000+"), so a large backlog isn't read every 5 seconds
+     */
     (
-      SELECT count(*) FROM async.task_running
-      WHERE consumed IS NULL AND yielded IS NULL
+      SELECT count(*)
+      FROM
+      (
+        SELECT 1
+        FROM async.task_running q
+        WHERE
+          async.task_execution_state(q) = 'READY'
+          AND COALESCE(q.source, '') != 'async.finish'
+        LIMIT 100001
+      ) x
     ) AS tasks_pending,
-    (
-      SELECT count(*) FROM async.task_running
-      WHERE consumed IS NOT NULL AND yielded IS NULL
-    ) AS tasks_running,
-    (
-      SELECT count(*) FROM async.task_running WHERE yielded IS NOT NULL
-    ) AS tasks_yielded
+    r.tasks_running,
+    r.tasks_yielded
   FROM
   (
     /* the last 60 minutes, current one included (pgasync's counts) */
@@ -740,7 +824,16 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
       COALESCE(sum(finished + failed), 0)::BIGINT AS tasks_processed_1h,
       COALESCE(sum(failed), 0)::BIGINT AS tasks_failed_1h
     FROM pgflow_api.minute_counts(date_trunc('minute', now()) - '59 minutes'::INTERVAL)
-  ) h;
+  ) h
+  CROSS JOIN
+  (
+    /* started tasks: one pass */
+    SELECT
+      count(*) FILTER (WHERE yielded IS NULL) AS tasks_running,
+      count(*) FILTER (WHERE yielded IS NOT NULL) AS tasks_yielded
+    FROM async.task_running
+    WHERE consumed IS NOT NULL OR yielded IS NOT NULL
+  ) r;
 
 /* task throughput per minute for the last hour, for the dashboard chart */
 CREATE OR REPLACE VIEW pgflow_api.task_throughput AS
@@ -1654,6 +1747,7 @@ TO pgflow_anon, pgflow_viewer;
 GRANT EXECUTE ON FUNCTION
   pgflow_api.first_task_since(TIMESTAMPTZ),
   pgflow_api.minute_counts(TIMESTAMPTZ),
+  pgflow_api.target_activity_counts(),
   pgflow_api.first_flow_since(TIMESTAMPTZ),
   pgflow_api.flow_run_arguments(BIGINT),
   pgflow_api.server_info_internal(),

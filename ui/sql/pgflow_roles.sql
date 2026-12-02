@@ -85,6 +85,17 @@ BEGIN
 END;
 $roles$;
 
+/* A ceiling on every console request.  PostgREST applies the settings of
+ * the role a request runs as, so a runaway query is cancelled rather than
+ * holding a snapshot open for minutes, which keeps vacuum from cleaning
+ * async's busiest tables and makes every later query slower.  The console's
+ * own queries take well under a second.
+ */
+ALTER ROLE pgflow_anon SET statement_timeout = '30s';
+ALTER ROLE pgflow_viewer SET statement_timeout = '30s';
+ALTER ROLE pgflow_operator SET statement_timeout = '30s';
+ALTER ROLE pgflow_admin SET statement_timeout = '30s';
+
 \if :{?auth_password}
 ALTER ROLE pgflow_authenticator PASSWORD :'auth_password';
 \echo 'pgflow roles: ready; pgflow_authenticator''s password set (PostgREST logs in with it: give the console the same value, PGFLOW_AUTH_PASSWORD)'

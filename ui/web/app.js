@@ -707,7 +707,7 @@ async function pageDashboard() {
         ['Flows running', d.flows_running], ['Flows started 24h', d.flows_started_24h],
         ['Flows failed 24h', d.flows_failed_24h, d.flows_failed_24h > 0],
         ['Tasks done 1h', d.tasks_processed_1h], ['Tasks failed 1h', d.tasks_failed_1h, d.tasks_failed_1h > 0],
-        ['Tasks pending', d.tasks_pending], ['Tasks running', d.tasks_running], ['Tasks yielded', d.tasks_yielded],
+        ['Tasks pending', capped(d.tasks_pending, 100000)], ['Tasks running', d.tasks_running], ['Tasks yielded', d.tasks_yielded],
       ];
       $('#tiles').innerHTML = tiles.map(([l, v, bad]) =>
         `<div class="tile"><div class="label">${esc(l)}</div><div class="value ${bad ? 'bad' : ''}">${esc(v)}</div></div>`).join('');
@@ -1896,6 +1896,10 @@ async function pageTask(id) {
 
 /* ---------- targets, pools, workers, configuration */
 
+/* counts the API stops at cap + 1 (queued tasks, read from an index):
+ * show "10,000+" rather than a misleadingly exact number */
+const capped = (n, cap) => (n > cap ? `${cap.toLocaleString()}+` : n);
+
 async function pageTargets() {
   /* fit layout: targets on top, pools | workers fill the rest; each panel
      scrolls inside itself.  Orchestrator settings live on #/server-settings */
@@ -1911,14 +1915,16 @@ async function pageTargets() {
   bindRefreshToggle();
   if ($('#editcfg')) $('#editcfg').onclick = () => { location.hash = '#/config'; };
 
-  /* tasks entered per target: a heavier query, refreshed once a minute */
+  /* tasks entered per target: a heavier query, refreshed once a minute and
+     never waited for: the tables show without it, and fill in when it
+     arrives */
   let activity = {}, activityAt = 0;
-  const loadActivity = async () => {
+  const loadActivity = () => {
     if (Date.now() - activityAt < 60000) return;
     activityAt = Date.now();
-    try {
-      activity = Object.fromEntries((await api.get('target_activity')).map(a => [a.target, a]));
-    } catch { /* keep the last counts */ }
+    api.get('target_activity')
+      .then(rows => { activity = Object.fromEntries(rows.map(a => [a.target, a])); load(); })
+      .catch(() => { /* keep the last counts */ });
   };
   const load = async () => {
     try {
@@ -1926,23 +1932,25 @@ async function pageTargets() {
       if (!$('#allw').checked) wp.task_id = 'not.is.null';
       const [targets, pools, workers] = await Promise.all([
         api.get('targets', { order: 'target' }), api.get('concurrency_pools', { order: 'concurrency_pool' }),
-        api.get('workers', wp), loadActivity(),
+        api.get('workers', wp),
       ]);
+      loadActivity();
       for (const t of targets) {
         const a = activity[t.target] || {};
-        t.tasks_entered_1h = a.tasks_entered_1h ?? (activityAt ? 0 : '');
-        t.tasks_entered_24h = a.tasks_entered_24h ?? (activityAt ? 0 : '');
+        const known = Object.keys(activity).length > 0;
+        t.tasks_entered_1h = a.tasks_entered_1h ?? (known ? 0 : '');
+        t.tasks_entered_24h = a.tasks_entered_24h ?? (known ? 0 : '');
       }
       keepScroll('#targets', table(targets, [
         { label: 'Target', render: r => `<b>${esc(r.target)}</b>${r.is_self_target ? ' <span class="muted">(internal)</span>' : r.is_builtin ? ' <span class="muted">(built-in)</span>' : ''}` },
         { label: 'Connection', cls: 'mono trunc', render: r => `<span title="${esc(r.connection_string)}">${esc(r.connection_string)}</span>` },
         { key: 'max_concurrency', label: 'Max', cls: 'num' },
         { key: 'active_workers', label: 'Active', cls: 'num' },
-        { key: 'tasks_pending', label: 'Pending', cls: 'num' },
+        { label: 'Pending', cls: 'num', render: r => capped(r.tasks_pending, 10000), title: 'queued in the target\'s own pool' },
         { key: 'tasks_running', label: 'Running', cls: 'num' },
         { key: 'tasks_yielded', label: 'Yielded', cls: 'num' },
-        { key: 'tasks_entered_1h', label: '1h', cls: 'num', title: 'tasks entered in the last hour (refreshed each minute)' },
-        { key: 'tasks_entered_24h', label: '24h', cls: 'num', title: 'tasks entered in the last day (refreshed each minute)' },
+        { key: 'tasks_entered_1h', label: '1h', cls: 'num', title: 'tasks entered in the last hour (refreshed each minute; estimated above 20,000)' },
+        { key: 'tasks_entered_24h', label: '24h', cls: 'num', title: 'tasks entered in the last day (refreshed each minute; estimated above 20,000)' },
         { label: 'Async finish', render: r => r.asynchronous_finish ? 'yes' : '' },
         { key: 'default_timeout', label: 'Timeout' },
         { key: 'flow_nodes', label: 'Flow nodes', cls: 'num' },
@@ -1956,7 +1964,7 @@ async function pageTargets() {
       keepScroll('#pools', table(pools, [
         { label: 'Pool', render: r => `${esc(r.concurrency_pool)}${r.is_target_pool ? ' <span class="muted">(target)</span>' : ''}` },
         { label: 'Usage', render: r => `<div style="display:flex;gap:8px;align-items:center"><div class="bar-fill"><div style="width:${Math.min(100, 100 * r.workers / Math.max(1, r.max_workers))}%"></div></div>${r.workers}/${r.max_workers}</div>` },
-        { key: 'pending_tasks', label: 'Pending', cls: 'num' },
+        { label: 'Pending', cls: 'num', render: r => capped(r.pending_tasks, 10000) },
       ]));
       keepScroll('#workers', table(workers, [
         { key: 'slot', label: 'Slot', cls: 'num' },
