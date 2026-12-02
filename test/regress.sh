@@ -88,6 +88,15 @@ prev_ref() {  # repo fallback: newest tag not pointing at HEAD
 ASYNC_PREV_REF="${ASYNC_PREV_REF:-$(prev_ref "$ASYNC_DIR" f77b343)}"
 FLOW_PREV_REF="${FLOW_PREV_REF:-$(prev_ref "$FLOW_DIR" 76cd44c)}"
 
+stamp() {  # repo ref file table: the version a release stamps (1.0 before stamps)
+  local v
+  v=$(git -C "$1" show "$2:$3" 2>/dev/null | sed -n "s/^UPDATE $4 SET version = '\(.*\)';$/\1/p")
+  echo "${v:-1.0}"
+}
+major() { echo "${1%%.*}"; }
+ASYNC_PREV_VERSION=$(stamp "$ASYNC_DIR" "$ASYNC_PREV_REF" async_server.sql async.control)
+FLOW_PREV_VERSION=$(stamp "$FLOW_DIR" "$FLOW_PREV_REF" flow.sql flow.control)
+
 ASYNC_FILES="async_upgrade.sql async.sql async_server.sql async_ui.sql"
 FLOW_FILES="flow_upgrade.sql flow.sql flow_server.sql flow_ui.sql"
 
@@ -153,7 +162,9 @@ if wants upgrade; then
   check "versions after upgrade" "$ASYNC_VERSION/$ASYNC_VERSION/$FLOW_VERSION" "$(versions rt_upgrade)"
   check "configured values are kept" "00:00:42" \
     "$(q rt_upgrade "SELECT light_maintenance_sleep FROM async.control")"
-  check "upgraded installs inherit synchronous_commit" "NULL" \
+  # 1.x installs upgraded to 2.0 keep inheriting (NULL); later ones keep 2.0's default
+  if [ "$(major "$ASYNC_PREV_VERSION")" -lt 2 ]; then sc=NULL; else sc=off; fi
+  check "upgraded installs keep their synchronous_commit" "$sc" \
     "$(q rt_upgrade "SELECT COALESCE(synchronous_commit, 'NULL') FROM async.control" 2>&1)"
   out=$(for f in $ASYNC_FILES; do psql -X -q -d rt_upgrade -o /dev/null -f "$ASYNC_DIR/$f" 2>&1; done
         for f in $FLOW_FILES; do psql -X -q -d rt_upgrade -o /dev/null -f "$FLOW_DIR/$f" 2>&1; done)
@@ -173,13 +184,22 @@ if wants guards; then
   section "guards: main scripts over an old install"
   recreate rt_guard
   install_prev rt_guard >/dev/null
-  out=$(load rt_guard "$ASYNC_DIR/async.sql")
-  check "async.sql refuses without async_upgrade.sql" "1" "$(echo "$out" | grep -c 'load async_upgrade.sql before async.sql')"
-  out=$(load rt_guard "$ASYNC_DIR/async_server.sql")
-  check "async_server.sql refuses without async_upgrade.sql" "1" "$(echo "$out" | grep -c 'load async_upgrade.sql before async_server.sql')"
-  out=$(load rt_guard "$FLOW_DIR/flow.sql")
-  check "flow.sql refuses without flow_upgrade.sql" "1" "$(echo "$out" | grep -c 'load flow_upgrade.sql before flow.sql')"
-  check "nothing was stamped" "1.0/1.0" "$(q rt_guard "SELECT (SELECT version FROM async.client_control) || '/' || (SELECT version FROM async.control)")"
+  # only a major version has an upgrade file to insist on
+  if [ "$(major "$ASYNC_VERSION")" -gt "$(major "$ASYNC_PREV_VERSION")" ]; then
+    out=$(load rt_guard "$ASYNC_DIR/async.sql")
+    check "async.sql refuses without async_upgrade.sql" "1" "$(echo "$out" | grep -c 'load async_upgrade.sql before async.sql')"
+    out=$(load rt_guard "$ASYNC_DIR/async_server.sql")
+    check "async_server.sql refuses without async_upgrade.sql" "1" "$(echo "$out" | grep -c 'load async_upgrade.sql before async_server.sql')"
+    check "nothing was stamped" "$ASYNC_PREV_VERSION/$ASYNC_PREV_VERSION" "$(q rt_guard "SELECT (SELECT version FROM async.client_control) || '/' || (SELECT version FROM async.control)")"
+  else
+    echo "  skip  async guards: $ASYNC_PREV_VERSION to $ASYNC_VERSION is not a major upgrade"
+  fi
+  if [ "$(major "$FLOW_VERSION")" -gt "$(major "$FLOW_PREV_VERSION")" ]; then
+    out=$(load rt_guard "$FLOW_DIR/flow.sql")
+    check "flow.sql refuses without flow_upgrade.sql" "1" "$(echo "$out" | grep -c 'load flow_upgrade.sql before flow.sql')"
+  else
+    echo "  skip  flow guard: $FLOW_PREV_VERSION to $FLOW_VERSION is not a major upgrade"
+  fi
 fi
 
 # --------------------------------------------------------------------------

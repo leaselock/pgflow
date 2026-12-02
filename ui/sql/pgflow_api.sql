@@ -36,9 +36,9 @@
 
 \set ON_ERROR_STOP 1
 
-/* The API is built on pgasync 2.x and pgflow 2.x (version stamps, argument
- * schemas, synchronous_commit, ...).  Refuse cleanly on older libraries
- * rather than failing partway through.
+/* The API is built on pgasync 3.x and pgflow 2.x (version stamps, argument
+ * schemas, synchronous_commit, pgasync's task counts, ...).  Refuse cleanly
+ * on older libraries rather than failing partway through.
  */
 DO
 $version_check$
@@ -57,10 +57,10 @@ BEGIN
     SELECT COALESCE(version, '1.0') INTO _flow FROM flow.control;
   END IF;
 
-  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 2
+  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 3
     OR split_part(_flow, '.', 1)::INT < 2
   THEN
-    RAISE EXCEPTION 'pgflow_api needs pgasync 2.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
+    RAISE EXCEPTION 'pgflow_api needs pgasync 3.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
       COALESCE(_async, '1.0'), _flow;
   END IF;
 END;
@@ -216,310 +216,17 @@ $$ LANGUAGE SQL STABLE;
 
 
 /* ------------------------------------------------------------------------
- * task statistics rollup (schema pgflow_stats)
+ * task counts
  *
- * The dashboard and throughput chart need finished / failed task counts per
- * minute.  Counting them from async.task_complete on every 5s refresh reads
- * the whole task history.  Instead each finished task is counted once into
- * pgflow_stats.task_minute and readers add only the small live tail.
+ * The dashboard and throughput chart read finished / failed task counts per
+ * minute from pgasync (async.task_minute, maintained by the orchestrator
+ * since pgasync 3.0; see async.count_tasks()), through
+ * pgflow_api.minute_counts().
  *
- * Bookkeeping, by task_id (async.task_task_id_seq, cache 1, so ids are
- * handed out in time order):
- *
- *   hi        every task with task_id < hi has been looked at once: finished
- *             ones are counted, unfinished ones (running, yielded, deferred,
- *             queued) went to the pending list
- *   pending   tasks below hi not finished when looked at; counted (and
- *             removed) once they finish, dropped if they disappear.  hi
- *             stops at unfinished tasks less than a minute old, so only
- *             stragglers end up here, not a burst of queued tasks
- *   live      readers count finished tasks with task_id >= hi, plus
- *             finished pending tasks, on the fly
- *
- * hi only advances over ids whose inserting transactions are known to be
- * over.  Each rollup samples (xid horizon, sequence value); a sample is safe
- * once the current snapshot's xmin has passed its xid horizon (every
- * transaction that could have taken those ids has ended).  So a transaction
- * that pushes tasks and commits minutes later is never skipped.
- *
- * The rollup runs inside the orchestrator as an async LOOP routine (PostgREST
- * reads are read only, so readers cannot maintain the cache themselves).  It
- * runs at most every 5 seconds (every second while catching up), 50000 task
- * ids per run, and never raises into the orchestrator.
+ * Consoles before that kept their own copy in a pgflow_stats schema, kept up
+ * by async loop and startup routines: those are removed at the end of
+ * this script, once nothing here uses them.
  * ---------------------------------------------------------------------- */
-
-CREATE SCHEMA IF NOT EXISTS pgflow_stats;
-REVOKE ALL ON SCHEMA pgflow_stats FROM PUBLIC;
-
-CREATE TABLE IF NOT EXISTS pgflow_stats.task_minute
-(
-  minute TIMESTAMPTZ PRIMARY KEY,
-  finished BIGINT NOT NULL DEFAULT 0,
-  failed BIGINT NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS pgflow_stats.rollup_state
-(
-  only_row BOOL PRIMARY KEY DEFAULT true CHECK (only_row),
-  hi BIGINT NOT NULL,
-  last_run TIMESTAMPTZ,
-  behind BOOL NOT NULL DEFAULT true
-);
-
-CREATE TABLE IF NOT EXISTS pgflow_stats.rollup_sample
-(
-  taken_at TIMESTAMPTZ PRIMARY KEY,
-  xid_horizon XID8 NOT NULL,
-  seq_value BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS pgflow_stats.pending
-(
-  task_id BIGINT PRIMARY KEY
-);
-
-/* Where counting starts on a new install: the most recent tasks (up to 100k
- * task ids back from the sequence), not the whole history.  The charts only
- * cover the last hour, and min(task_id) over a long, regularly purged history
- * can be very slow (it steps over the deleted low end of the index).  The
- * lookup is bounded to the top of the index, and skipped entirely once the
- * rollup has a starting point.
- */
-INSERT INTO pgflow_stats.rollup_state(hi)
-SELECT COALESCE(
-  (SELECT min(task_id) FROM async.task WHERE task_id >= GREATEST(1, q.last_value - 100000)),
-  q.last_value + CASE WHEN q.is_called THEN 1 ELSE 0 END)   /* no tasks yet */
-FROM async.task_task_id_seq q
-WHERE NOT EXISTS (SELECT 1 FROM pgflow_stats.rollup_state)
-ON CONFLICT DO NOTHING;
-
-/* add finished tasks (processed, failed) to the per minute counts */
-CREATE OR REPLACE PROCEDURE pgflow_stats.add_counts(_rows JSONB) AS
-$$
-BEGIN
-  INSERT INTO pgflow_stats.task_minute AS m (minute, finished, failed)
-  SELECT
-    date_trunc('minute', (r->>'processed')::TIMESTAMPTZ),
-    count(*) FILTER (WHERE NOT (r->>'failed')::BOOL),
-    count(*) FILTER (WHERE (r->>'failed')::BOOL)
-  FROM jsonb_array_elements(_rows) r
-  GROUP BY 1
-  ON CONFLICT (minute) DO UPDATE SET
-    finished = m.finished + excluded.finished,
-    failed = m.failed + excluded.failed;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE OR REPLACE PROCEDURE pgflow_stats.rollup(_force BOOL DEFAULT false) AS
-$$
-DECLARE
-  s pgflow_stats.rollup_state;
-  _chunk BIGINT := 50000;
-  _snap pg_snapshot := pg_current_snapshot();
-  _safe BIGINT;
-  _start BIGINT;
-  _new_hi BIGINT;
-  _rows JSONB;
-BEGIN
-  /* every 5 seconds; every second while catching up.  50000 ids a second
-   * still outpaces the orchestrator.
-   *
-   * This runs on every orchestrator cycle, so decide with a plain read first:
-   * taking the row lock assigns a transaction id and writes WAL, which made
-   * every cycle a write transaction (and, with synchronous_commit on, a WAL
-   * flush) even when there was nothing to do.  Re-check under the lock in
-   * case another session ran in between.
-   */
-  SELECT * INTO s FROM pgflow_stats.rollup_state;
-
-  IF NOT FOUND
-    OR (NOT _force AND s.last_run > clock_timestamp()
-      - CASE WHEN s.behind THEN '1 second' ELSE '5 seconds' END::INTERVAL)
-  THEN
-    RETURN;
-  END IF;
-
-  SELECT * INTO s FROM pgflow_stats.rollup_state FOR UPDATE SKIP LOCKED;
-
-  IF NOT FOUND
-    OR (NOT _force AND s.last_run > clock_timestamp()
-      - CASE WHEN s.behind THEN '1 second' ELSE '5 seconds' END::INTERVAL)
-  THEN
-    RETURN;
-  END IF;
-
-  /* sample now; use the newest earlier sample that is safe */
-  INSERT INTO pgflow_stats.rollup_sample
-  SELECT clock_timestamp(), pg_snapshot_xmax(_snap), last_value
-  FROM async.task_task_id_seq
-  ON CONFLICT DO NOTHING;
-
-  SELECT seq_value INTO _safe
-  FROM pgflow_stats.rollup_sample
-  WHERE
-    xid_horizon <= pg_snapshot_xmin(_snap)
-    AND taken_at < clock_timestamp() - '1 second'::INTERVAL
-  ORDER BY taken_at DESC
-  LIMIT 1;
-
-  IF _safe IS NOT NULL
-  THEN
-    DELETE FROM pgflow_stats.rollup_sample
-    WHERE taken_at < (
-      SELECT max(taken_at) FROM pgflow_stats.rollup_sample WHERE seq_value = _safe);
-
-    /* Never work through more history than the counts need: the charts
-     * show the last hour and task_minute keeps a week, but only counts what
-     * the rollup saw.  If it fell far behind (the orchestrator was paused or
-     * stopped, or this was installed on a busy database), jump to the tasks
-     * of the last day instead of reading everything in between.
-     */
-    _start := GREATEST(s.hi, pgflow_api.first_task_since(now() - '1 day'::INTERVAL));
-
-    /* skip gaps left by deleted history */
-    SELECT GREATEST(_start, COALESCE(min(task_id), _start)) INTO _start
-    FROM async.task WHERE task_id >= _start;
-
-    _new_hi := LEAST(_safe + 1, _start + _chunk);
-
-    /* stop at the first unfinished task less than a minute old: young tasks
-     * stay in the live tail.  Only stragglers (running, yielded or deferred
-     * for over a minute) go to the pending list.  Without this a burst of
-     * queued tasks would all land in pending and every rollup would join
-     * them against task_running while the orchestrator churns it.
-     */
-    _new_hi := LEAST(_new_hi, COALESCE((
-      SELECT min(task_id)
-      FROM async.task_running
-      WHERE
-        task_id >= _start
-        AND task_id < _new_hi
-        AND entered > now() - '1 minute'::INTERVAL), _new_hi));
-
-    IF _new_hi > _start
-    THEN
-      /* one statement, one snapshot: each task is either counted or pending */
-      WITH r AS
-      (
-        SELECT task_id, processed, failed
-        FROM async.task
-        WHERE task_id >= _start AND task_id < _new_hi
-      ),
-      p AS
-      (
-        INSERT INTO pgflow_stats.pending
-        SELECT task_id FROM r WHERE processed IS NULL
-        ON CONFLICT DO NOTHING
-      )
-      SELECT jsonb_agg(jsonb_build_object('processed', processed, 'failed', failed))
-      INTO _rows
-      FROM r
-      WHERE processed IS NOT NULL;
-
-      IF _rows IS NOT NULL
-      THEN
-        CALL pgflow_stats.add_counts(_rows);
-      END IF;
-    END IF;
-
-    s.behind := _new_hi >= _start + _chunk;
-    s.hi := GREATEST(s.hi, _new_hi);
-  END IF;
-
-  /* pending tasks that finished since */
-  WITH d AS
-  (
-    DELETE FROM pgflow_stats.pending p
-    USING async.task t
-    WHERE t.task_id = p.task_id AND t.processed IS NOT NULL
-    RETURNING t.processed, t.failed
-  )
-  SELECT jsonb_agg(jsonb_build_object('processed', processed, 'failed', failed))
-  INTO _rows
-  FROM d;
-
-  IF _rows IS NOT NULL
-  THEN
-    CALL pgflow_stats.add_counts(_rows);
-  END IF;
-
-  /* ... and ones removed from the history without finishing */
-  DELETE FROM pgflow_stats.pending p
-  WHERE NOT EXISTS (SELECT 1 FROM async.task t WHERE t.task_id = p.task_id);
-
-  DELETE FROM pgflow_stats.task_minute WHERE minute < now() - '7 days'::INTERVAL;
-
-  UPDATE pgflow_stats.rollup_state SET
-    hi = s.hi,
-    behind = s.behind,
-    last_run = clock_timestamp();
-
-EXCEPTION WHEN OTHERS THEN
-  /* never take the orchestrator down over statistics */
-  PERFORM async.log('WARNING', 'pgflow_stats.rollup: ' || SQLERRM);
-END;
-$$ LANGUAGE plpgsql;
-
-/* finished / failed tasks per minute since _since: cached minutes plus the
- * live tail.  Dynamic SQL so the planner sees the real watermark and walks
- * the task_id index instead of guessing at a parameter.
- */
-CREATE OR REPLACE FUNCTION pgflow_stats.minute_counts(_since TIMESTAMPTZ)
-  RETURNS TABLE (minute TIMESTAMPTZ, finished BIGINT, failed BIGINT) AS
-$$
-DECLARE
-  /* the live tail starts where the rollup stopped, but never more than an
-   * hour before _since: a rollup that fell behind (orchestrator paused or
-   * stopped) must not turn every dashboard request into a read of the whole
-   * history.  Tasks entered earlier and finished since then are counted
-   * once the rollup reaches them.
-   */
-  _hi BIGINT := GREATEST(
-    COALESCE((SELECT hi FROM pgflow_stats.rollup_state), 0),
-    pgflow_api.first_task_since(_since - '1 hour'::INTERVAL));
-BEGIN
-  RETURN QUERY EXECUTE format($q$
-    SELECT x.minute, sum(x.finished)::BIGINT, sum(x.failed)::BIGINT
-    FROM
-    (
-      SELECT m.minute, m.finished, m.failed
-      FROM pgflow_stats.task_minute m
-      WHERE m.minute >= $1
-      UNION ALL
-      SELECT
-        date_trunc('minute', t.processed),
-        count(*) FILTER (WHERE NOT t.failed),
-        count(*) FILTER (WHERE t.failed)
-      FROM async.task_complete t
-      WHERE t.task_id >= %s AND t.processed >= $1
-      GROUP BY 1
-      UNION ALL
-      SELECT
-        date_trunc('minute', t.processed),
-        count(*) FILTER (WHERE NOT t.failed),
-        count(*) FILTER (WHERE t.failed)
-      FROM pgflow_stats.pending p
-      JOIN async.task_complete t USING (task_id)
-      WHERE t.processed >= $1
-      GROUP BY 1
-    ) x
-    GROUP BY x.minute$q$, _hi)
-  USING _since;
-END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp
-/* the live tail is an index range read; parallel workers only add dynamic
- * shared memory pressure (Docker's 64MB /dev/shm ran out under load) */
-SET max_parallel_workers_per_gather = 0;
-
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgflow_stats FROM PUBLIC;
-REVOKE ALL ON ALL PROCEDURES IN SCHEMA pgflow_stats FROM PUBLIC;
-GRANT USAGE ON SCHEMA pgflow_stats TO pgflow_viewer;
-GRANT EXECUTE ON FUNCTION pgflow_stats.minute_counts(TIMESTAMPTZ) TO pgflow_viewer;
-
-/* run the rollup in the orchestrator loop (no-op if already registered) */
-SELECT async.push_routine('LOOP', 'pgflow_stats.rollup()');
-
 
 /* ------------------------------------------------------------------------
  * read only views (pgflow_viewer)
@@ -640,69 +347,25 @@ CREATE OR REPLACE VIEW pgflow_api.control AS
     synchronous_commit
   FROM async.control;
 
-/* The first task_id entered at or after _since (or the next id to be used,
- * if none).  task_id rises with time, so this searches the task_id index:
- * stepping back from the newest id in growing strides until it passes
- * _since, then bisecting.  It only reads recent ids, never the low end of a
- * long, regularly purged history, and takes a few dozen index lookups where
- * filtering on "entered" (which has no index) would read every task.
+/* The first task_id entered at or after _since (async.first_task_since(),
+ * an index search on task_id).  SECURITY DEFINER: views that use it run as
+ * the caller, who can't read async.task.
  */
 CREATE OR REPLACE FUNCTION pgflow_api.first_task_since(_since TIMESTAMPTZ)
   RETURNS BIGINT AS
 $$
-DECLARE
-  _top BIGINT;
-  _hi BIGINT;     /* known: the first task at or above it is >= _since */
-  _lo BIGINT;     /* known: tasks at or below it are < _since */
-  _stride BIGINT := 1;
-  _mid BIGINT;
-  _entered TIMESTAMPTZ;
+  SELECT async.first_task_since(_since);
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
 
-  /* the first task at or after _id, and when it was entered */
-  _probe_id BIGINT;
-BEGIN
-  SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END INTO _top
-  FROM async.task_task_id_seq;
-
-  _hi := _top + 1;
-  LOOP
-    _mid := _hi - _stride;
-    IF _mid < 1
-    THEN
-      _lo := 0;
-      EXIT;
-    END IF;
-
-    SELECT task_id, entered INTO _probe_id, _entered
-    FROM async.task WHERE task_id >= _mid ORDER BY task_id LIMIT 1;
-
-    IF _probe_id IS NULL OR _entered >= _since
-    THEN
-      _hi := _mid;
-      _stride := _stride * 2;
-    ELSE
-      _lo := _probe_id;
-      EXIT;
-    END IF;
-  END LOOP;
-
-  WHILE _hi - _lo > 1
-  LOOP
-    _mid := _lo + (_hi - _lo) / 2;
-    SELECT task_id, entered INTO _probe_id, _entered
-    FROM async.task WHERE task_id >= _mid AND task_id < _hi ORDER BY task_id LIMIT 1;
-
-    IF _probe_id IS NULL OR _entered >= _since
-    THEN
-      _hi := _mid;
-    ELSE
-      _lo := _probe_id;
-    END IF;
-  END LOOP;
-
-  RETURN _hi;
-END;
-$$ LANGUAGE PLPGSQL STABLE SECURITY DEFINER;
+/* finished / failed tasks per minute since _since (async.minute_counts()),
+ * for the dashboard and throughput chart; SECURITY DEFINER for the same
+ * reason
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.minute_counts(_since TIMESTAMPTZ)
+  RETURNS TABLE (minute TIMESTAMPTZ, finished BIGINT, failed BIGINT) AS
+$$
+  SELECT * FROM async.minute_counts(_since);
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
 
 /* The first flow_id created at or after _since (or one past the newest run,
  * if none).  flow_id rises with created, which has no index; same search as
@@ -1072,16 +735,16 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
     ) AS tasks_yielded
   FROM
   (
-    /* the last 60 minutes, current one included, from pgflow_stats */
+    /* the last 60 minutes, current one included (pgasync's counts) */
     SELECT
       COALESCE(sum(finished + failed), 0)::BIGINT AS tasks_processed_1h,
       COALESCE(sum(failed), 0)::BIGINT AS tasks_failed_1h
-    FROM pgflow_stats.minute_counts(date_trunc('minute', now()) - '59 minutes'::INTERVAL)
+    FROM pgflow_api.minute_counts(date_trunc('minute', now()) - '59 minutes'::INTERVAL)
   ) h;
 
 /* task throughput per minute for the last hour, for the dashboard chart */
 CREATE OR REPLACE VIEW pgflow_api.task_throughput AS
-  /* cached per minute counts plus the live tail (see pgflow_stats) */
+  /* counted minutes plus the live tail (see async.count_tasks()) */
   SELECT
     m.minute,
     COALESCE(c.finished, 0) AS finished,
@@ -1090,7 +753,7 @@ CREATE OR REPLACE VIEW pgflow_api.task_throughput AS
     date_trunc('minute', now()) - '59 minutes'::INTERVAL,
     date_trunc('minute', now()),
     '1 minute'::INTERVAL) m(minute)
-  LEFT JOIN pgflow_stats.minute_counts(
+  LEFT JOIN pgflow_api.minute_counts(
     date_trunc('minute', now()) - '59 minutes'::INTERVAL) c USING (minute)
   ORDER BY m.minute;
 
@@ -1990,6 +1653,7 @@ TO pgflow_anon, pgflow_viewer;
 
 GRANT EXECUTE ON FUNCTION
   pgflow_api.first_task_since(TIMESTAMPTZ),
+  pgflow_api.minute_counts(TIMESTAMPTZ),
   pgflow_api.first_flow_since(TIMESTAMPTZ),
   pgflow_api.flow_run_arguments(BIGINT),
   pgflow_api.server_info_internal(),
@@ -2029,3 +1693,18 @@ TO pgflow_admin;
 
 /* let PostgREST pick up the changes */
 NOTIFY pgrst, 'reload schema';
+
+
+/* ------------------------------------------------------------------------
+ * consoles before pgasync 3.0 kept task counts in pgflow_stats (see "task
+ * counts" above): unregister its async routines (this console's own entries
+ * in async.control) and drop it.  Last, so no view here still depends on it.
+ * ---------------------------------------------------------------------- */
+UPDATE async.control SET
+  loop_routines = array_remove(loop_routines, 'pgflow_stats.rollup()'),
+  startup_routines = array_remove(startup_routines, 'pgflow_stats.restart()')
+WHERE
+  'pgflow_stats.rollup()' = ANY(loop_routines)
+  OR 'pgflow_stats.restart()' = ANY(startup_routines);
+
+DROP SCHEMA IF EXISTS pgflow_stats CASCADE;
