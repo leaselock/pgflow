@@ -119,6 +119,17 @@ PGFLOW_ANON_ACCESS="${PGFLOW_ANON_ACCESS:-anon}"
 PGFLOW_DEMO="${PGFLOW_DEMO:-true}"
 PGFLOW_WEB_HOST="${PGFLOW_WEB_HOST:-127.0.0.1}"
 PGFLOW_WEB_PORT="${PGFLOW_WEB_PORT:-8080}"
+# both set: the console serves HTTPS (on PGFLOW_WEB_PORT) instead of HTTP
+PGFLOW_WEB_CERT="${PGFLOW_WEB_CERT:-}"
+PGFLOW_WEB_KEY="${PGFLOW_WEB_KEY:-}"
+if [ -n "$PGFLOW_WEB_CERT$PGFLOW_WEB_KEY" ]; then
+  WEB_URL="https://127.0.0.1:$PGFLOW_WEB_PORT"
+  # the probes go to 127.0.0.1, which the certificate needn't name
+  WEB_CURL="curl -sk"
+else
+  WEB_URL="http://127.0.0.1:$PGFLOW_WEB_PORT"
+  WEB_CURL="curl -s"
+fi
 PGFLOW_API_PORT="${PGFLOW_API_PORT:-3000}"
 POSTGREST_BIN="${POSTGREST_BIN:-postgrest}"
 RUN="${PGFLOW_RUN_DIR:-$HERE/run}"
@@ -510,14 +521,23 @@ postgrest_start() {
 web_start() {
   command -v python3 >/dev/null 2>&1 || die "python3 not found (it serves the console)"
   check_port web "$PGFLOW_WEB_PORT" PGFLOW_WEB_PORT
+  local tls=()
+  if [ -n "$PGFLOW_WEB_CERT$PGFLOW_WEB_KEY" ]; then
+    [ -n "$PGFLOW_WEB_CERT" ] && [ -n "$PGFLOW_WEB_KEY" ] ||
+      die "HTTPS needs both PGFLOW_WEB_CERT and PGFLOW_WEB_KEY"
+    [ -r "$PGFLOW_WEB_CERT" ] || die "PGFLOW_WEB_CERT: can't read $PGFLOW_WEB_CERT"
+    [ -r "$PGFLOW_WEB_KEY" ] || die "PGFLOW_WEB_KEY: can't read $PGFLOW_WEB_KEY"
+    tls=(--cert "$PGFLOW_WEB_CERT" --key "$PGFLOW_WEB_KEY")
+  fi
   launch web python3 "$HERE/serve.py" --root "$UI/web" \
-    --api "http://127.0.0.1:$PGFLOW_API_PORT" --host "$PGFLOW_WEB_HOST" --port "$PGFLOW_WEB_PORT"
+    --api "http://127.0.0.1:$PGFLOW_API_PORT" --host "$PGFLOW_WEB_HOST" --port "$PGFLOW_WEB_PORT" \
+    ${tls[@]+"${tls[@]}"}
 }
 
 wait_for_api() {
   local i
   for i in $(seq 1 40); do
-    curl -s "http://127.0.0.1:$PGFLOW_WEB_PORT/api/whoami" 2>/dev/null | grep -q '"role"' && return 0
+    $WEB_CURL "$WEB_URL/api/whoami" 2>/dev/null | grep -q '"role"' && return 0
     sleep 0.5
   done
   say "WARNING: the console's API isn't answering yet (see run/postgrest.log and run/web.log)"
@@ -565,7 +585,7 @@ cmd_start() {
   fi
   postgrest_start
   web_start
-  wait_for_api && say "console: http://localhost:$PGFLOW_WEB_PORT  (access without a token: $PGFLOW_ANON_ACCESS)"
+  wait_for_api && say "console: ${WEB_URL%%://*}://localhost:$PGFLOW_WEB_PORT  (access without a token: $PGFLOW_ANON_ACCESS)"
   [ "$PGFLOW_ANON_ACCESS" = anon ] && say "sign in with a token from: $0 token pgflow_admin"
   return 0
 }
@@ -592,7 +612,7 @@ cmd_status() {
   p=$(q "$PGFLOW_DB" "SELECT CASE WHEN a.pid IS NULL THEN 'not running' WHEN c.paused THEN 'paused' ELSE 'running since ' || to_char(c.running_since, 'YYYY-MM-DD HH24:MI:SS') END
     FROM async.control c LEFT JOIN pg_stat_activity a ON a.pid = c.pid" 2>/dev/null)
   printf '  %-13s %s\n' async.main "${p:-unknown (database not reachable or not installed)}"
-  p=$(curl -s "http://127.0.0.1:$PGFLOW_WEB_PORT/api/whoami" 2>/dev/null | head -c 200)
+  p=$($WEB_CURL "$WEB_URL/api/whoami" 2>/dev/null | head -c 200)
   printf '  %-13s %s\n' console "${p:-not answering on port $PGFLOW_WEB_PORT}"
 }
 

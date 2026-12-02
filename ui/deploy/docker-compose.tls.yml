@@ -1,0 +1,28 @@
+# Serves the console over HTTPS, on the same port (PGFLOW_WEB_PORT):
+#
+#   PGFLOW_WEB_CERT=/path/fullchain.pem PGFLOW_WEB_KEY=/path/privkey.pem \
+#     docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
+#
+# (or set both in .env, and COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml
+# to drop the -f options).  Also layers on docker-compose.external.yml.
+#
+# The files are mounted as they are when the container starts: after a
+# renewal, `docker compose ... up -d --force-recreate web`.
+services:
+  web:
+    volumes:
+      - type: bind
+        source: ./nginx-tls.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PGFLOW_WEB_CERT:?set PGFLOW_WEB_CERT to the certificate chain (PEM)}
+        target: /etc/nginx/certs/fullchain.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PGFLOW_WEB_KEY:?set PGFLOW_WEB_KEY to the private key (PEM)}
+        target: /etc/nginx/certs/privkey.pem
+        read_only: true
+        bind: {create_host_path: false}

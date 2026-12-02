@@ -408,7 +408,7 @@ Things to know:
   browsers too.
 * **The web server is `local/serve.py`**, a small Python server (standard
   library only) that serves `web/` and forwards `/api/` to PostgREST, as
-  nginx does in Docker. It's meant for one person's use; for anything more,
+  nginx does in Docker. It can serve HTTPS ([HTTPS](#https), below). It's meant for one person's use; for anything more,
   put nginx or another web server in front with `deploy/nginx.conf` as the
   model.
 * **Stopping ends the orchestrator's session**, the same as stopping its
@@ -531,6 +531,54 @@ the database.
   to a person.
 * **For real users, prefer a proxy** that injects a token per user (above).
 
+## HTTPS
+
+The console serves plain HTTP by default. Given a certificate and key, it
+serves HTTPS on the same port instead (`PGFLOW_WEB_PORT`), and redirects
+plain HTTP requests to that port to `https://` on the same host and port.
+Tokens travel in every request's `Authorization` header, so use HTTPS
+whenever the console is reachable from other machines.
+
+The certificate file is the chain in PEM: the server's certificate first,
+then any intermediates (certbot's `fullchain.pem`). The key is PEM and
+unencrypted (certbot's `privkey.pem`). TLS 1.2 and later.
+
+**Without Docker** (`local/pgflow-local.sh`): set both in `local/local.env`,
+then `start`:
+
+```sh
+PGFLOW_WEB_CERT=/etc/letsencrypt/live/flow.example.com/fullchain.pem
+PGFLOW_WEB_KEY=/etc/letsencrypt/live/flow.example.com/privkey.pem
+```
+
+`start` prints the `https://` URL, and `status` checks the console over
+HTTPS. After a renewal, `kill -HUP $(cat local/run/web.pid)` loads the new
+files without dropping connections (a certbot `--deploy-hook` can do it). If
+they don't load (a key that doesn't match the certificate, a half-written
+file), the console keeps serving the old certificate and logs why in
+`run/web.log`. `local/serve.py` takes the same files directly as `--cert` and
+`--key`.
+
+**Docker:** layer `deploy/docker-compose.tls.yml` on either compose file. It
+mounts `deploy/nginx-tls.conf` in place of `nginx.conf`, and the two files
+into the `web` container:
+
+```sh
+cd ui/deploy
+PGFLOW_WEB_CERT=/path/fullchain.pem PGFLOW_WEB_KEY=/path/privkey.pem \
+  docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
+```
+
+To make it stick, put both variables in `deploy/.env` along with
+`COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml`, so plain
+`docker compose` commands include it. Files are mounted as they are when the
+container is created, so after a renewal run
+`docker compose up -d --force-recreate web`.
+
+For a development certificate your browser trusts, `mkcert localhost
+127.0.0.1` makes one (after `mkcert -install`). A self-signed certificate
+works too, with a browser warning.
+
 ## Security notes
 
 * Web roles get no table privileges in `async` / `flow`. They read through
@@ -611,7 +659,8 @@ web/                       index.html, app.js, app.css, vendor/viz-global.js (MI
 deploy/docker-compose.yml  self-contained stack (db, installer, orchestrator, postgrest, web)
 deploy/docker-compose.external.yml  postgrest + web against an existing database
 deploy/install.sh          installer service script (installs/upgrades the libraries)
-deploy/                    nginx.conf, postgrest.conf, .env.example
+deploy/docker-compose.tls.yml  HTTPS for the web service (with nginx-tls.conf)
+deploy/                    nginx.conf, nginx-tls.conf, postgrest.conf, .env.example
 scripts/make_token.py      JWT helper (stdlib only)
 local/pgflow-local.sh      run the stack without docker (start, stop, status, upgrade, token, ...)
 local/serve.py             static files + /api proxy for local/pgflow-local.sh (stdlib only)
