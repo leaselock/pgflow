@@ -72,8 +72,14 @@ stack_up() {
   [ -f "$DEPLOY/docker-compose.yml" ] &&
     docker compose -f "$DEPLOY/docker-compose.yml" ps --status running db 2>/dev/null | grep -q db
 }
+# testing against the stack's database, not just with the stack running
+# (another server may be under test while it runs)
+on_stack() {
+  stack_up && [ "$PGPORT" = "${PGFLOW_DB_PORT:-5433}" ] &&
+    case "$PGHOST" in localhost|127.0.0.1|::1) true;; *) false;; esac
+}
 dump_schema() {  # db -> schema of async and flow, without dump noise
-  if stack_up; then
+  if on_stack; then
     docker compose -f "$DEPLOY/docker-compose.yml" exec -T db pg_dump -U "$PGUSER" -s -n async -n flow "$1"
   else
     pg_dump -s -n async -n flow "$1"
@@ -171,7 +177,9 @@ if wants upgrade; then
   check "second load changes nothing" "" "$(echo "$out" | grep -E 'ERROR|upgrading')"
   dump_schema rt_upgrade > "$TMP/upgraded.sql"
   dump_schema rt_fresh > "$TMP/fresh.sql"
-  if diff "$TMP/upgraded.sql" "$TMP/fresh.sql" > "$TMP/schema.diff"; then
+  if ! grep -q 'CREATE TABLE async.control' "$TMP/fresh.sql"; then
+    fail "schema dump of rt_fresh is empty or failed (wrong server?)"
+  elif diff "$TMP/upgraded.sql" "$TMP/fresh.sql" > "$TMP/schema.diff"; then
     pass "upgraded schema matches a fresh install"
   else
     fail "upgraded schema differs from a fresh install ($(grep -c '^[<>]' "$TMP/schema.diff") lines):"
@@ -212,7 +220,7 @@ if wants client; then
   check "client versions" "$ASYNC_VERSION/$FLOW_VERSION" "$(versions rt_client)"
   # dblink runs inside the server, so localhost is the server itself
   cs="host=localhost port=5432 dbname=rt_fresh user=$PGUSER password=$PGPASSWORD"
-  stack_up || cs="host=$PGHOST port=$PGPORT dbname=rt_fresh user=$PGUSER password=$PGPASSWORD"
+  on_stack || cs="host=$PGHOST port=$PGPORT dbname=rt_fresh user=$PGUSER password=$PGPASSWORD"
   out=$(q rt_client "SELECT async.server('$cs') IS NOT NULL" 2>&1)
   check "client accepts a server on the same version" "t" "$out"
   q rt_fresh "UPDATE async.control SET version = '1.0'" >/dev/null
