@@ -2427,6 +2427,58 @@ END;
 $$ LANGUAGE plpgsql;
 
 /* "empty": false is explicit: configure_flow keeps old values for omitted keys */
+/* --- showcase -------------------------------------------------------------
+ * A nightly-ETL shaped flow that's easy to watch: every node and step runs
+ * demo.work, which only sleeps (sleep_ms, randomized 0..2x unless jitter is
+ * false): with sleep_ms 1500 a run takes 10-20 seconds and the graph fills
+ * in step by step.  (Schema defaults only pre-fill the console's form; a run
+ * started from SQL passes sleep_ms itself.)
+ * Two extracts run in parallel and meet at a validation step; facts fan out
+ * into 8 daily steps on a 32 slot target; marts and statistics run side by
+ * side and rejoin at publish.  fail_pct makes units of work fail at random.
+ */
+CREATE OR REPLACE PROCEDURE demo.configure_showcase() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.showcase', $j$
+  {
+    "argument_schema": {
+      "type": "object",
+      "description": "a nightly ETL shaped flow to watch in the console",
+      "properties": {
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 1500,
+                     "description": "average time each node and step takes (ms)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize it between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0,
+                     "description": "chance a unit of work fails (%)"}
+      },
+      "x-order": ["sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    },
+    "nodes": [
+      {"node": "demo.sc_extract_customers", "target": "SELF", "routine": "demo.work"},
+      {"node": "demo.sc_extract_orders", "target": "SELF", "routine": "demo.work"},
+      {"node": "demo.sc_validate", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.sc_extract_customers"}, {"parent": "demo.sc_extract_orders"}]},
+      {"node": "demo.sc_load_dimensions", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_load_facts", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.work",
+       "steps": [{"day": 1}, {"day": 2}, {"day": 3}, {"day": 4},
+                 {"day": 5}, {"day": 6}, {"day": 7}, {"day": 8}],
+       "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_refresh_marts", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.sc_load_dimensions"}, {"parent": "demo.sc_load_facts"}]},
+      {"node": "demo.sc_analyze", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.sc_load_facts"}]},
+      {"node": "demo.sc_publish", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.sc_refresh_marts"}, {"parent": "demo.sc_analyze"}]},
+      {"node": "demo.sc_notify", "target": "SELF", "routine": "demo.work",
+       "dependencies": [{"parent": "demo.sc_publish", "continue_on_failure": true}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE PROCEDURE demo.configure_pipeline() AS
 $cfg$
 BEGIN
@@ -2644,6 +2696,9 @@ DELETE FROM demo.catalog WHERE flow NOT LIKE 'demo.%';
 
 INSERT INTO demo.catalog(flow, category, description, example_arguments, failure_arguments)
 VALUES
+  ('demo.showcase', 'basics',
+   'nightly ETL shaped flow to watch: parallel extracts, validation, 8 parallel daily fact steps, marts and statistics rejoining at publish',
+   '{"sleep_ms": 1500}', '{"sleep_ms": 1500, "fail_pct": 10}'),
   ('demo.pipeline', 'basics',
    'extract -> 6 parallel transform steps -> load -> report',
    '{}', '{"fail_part": 3}'),
@@ -2740,6 +2795,7 @@ BEGIN
   PERFORM async.push_routine('LOOP', 'demo.callback_pump()');
 
   CALL demo.configure_pipeline();
+  CALL demo.configure_showcase();
   CALL demo.configure_stress_step_fanout();
   CALL demo.configure_stress_dag_wide();
   CALL demo.configure_stress_dag_deep();

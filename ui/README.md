@@ -17,7 +17,7 @@ It has two parts:
 browser ──> nginx (web/ + /api proxy) ──> PostgREST ──> pgflow_api ──> async / flow
 ```
 
-![Run detail for a running flow: status-colored DAG with pan and zoom, node table and tasks](../docs/screenshots/run-detail-running.png)
+![A flow run in the console: the graph fills in as nodes start and finish](../docs/screenshots/flow-run.gif)
 
 ## What you can do
 
@@ -34,16 +34,20 @@ browser ──> nginx (web/ + /api proxy) ──> PostgREST ──> pgflow_api �
 
 | | |
 |---|---|
+| ![Running flow](../docs/screenshots/run-detail-running.png) | ![Flow code](../docs/screenshots/flow-code.png) |
+| A run in progress: status-colored graph with pan and zoom, node table and tasks | Code panel: the flow's configuration procedure and its node and step routines, looked up on the orchestrator or, over dblink, on the targets, with PL/pgSQL highlighting |
+| ![Run form](../docs/screenshots/run-form.png) | ![Failed run](../docs/screenshots/run-detail-failed.png) |
+| Run a flow: a form built from its argument schema, kept in sync with the JSON | A failed run: the failing step's error and cancelled descendants |
 | ![Dashboard](../docs/screenshots/dashboard.png) | ![Flow runs](../docs/screenshots/flow-runs.png) |
 | Dashboard: orchestrator status, counters, throughput, workers | Flow runs, filterable by flow and status |
-| ![ETL run](../docs/screenshots/run-detail-etl.png) | ![Failed run](../docs/screenshots/run-detail-failed.png) |
-| A finished nightly ETL run with per-day load steps | A failed run: the failing step's error and cancelled descendants |
-| ![Flows](../docs/screenshots/flows.png) | ![Flow configuration](../docs/screenshots/flow-config.png) |
-| Configured flows | Flow configuration graph and node settings |
-| ![Flow editor](../docs/screenshots/flow-editor.png) | ![Tasks](../docs/screenshots/tasks.png) |
-| Flow editor: JSON with live graph preview and validation | Tasks across all flows, with bulk actions |
-| ![Targets and pools](../docs/screenshots/targets.png) | ![Server log](../docs/screenshots/server-log.png) |
-| Targets, pools and orchestrator settings (viewer: passwords masked) | Live server log |
+| ![ETL run](../docs/screenshots/run-detail-etl.png) | ![Flows](../docs/screenshots/flows.png) |
+| A finished nightly ETL run with per-day load steps | Configured flows |
+| ![Flow configuration](../docs/screenshots/flow-config.png) | ![Flow editor](../docs/screenshots/flow-editor.png) |
+| Flow configuration graph and node settings | Flow editor: JSON with live graph preview and validation |
+| ![Tasks](../docs/screenshots/tasks.png) | ![Targets and pools](../docs/screenshots/targets.png) |
+| Tasks across all flows, with bulk actions | Targets, pools and orchestrator settings (viewer: passwords masked) |
+| ![Server log](../docs/screenshots/server-log.png) | |
+| Live server log | |
 
 ## Quick start (self-contained, Docker)
 
@@ -156,6 +160,7 @@ failure-inducing arguments. (`demo.stress_subflow_child` and
 
 | Flow | What it shows | Arguments (defaults) |
 |---|---|---|
+| `demo.showcase` | a nightly-ETL shaped flow that's easy to watch (it only sleeps): two parallel extracts meet at validation, 8 parallel daily fact steps, marts and statistics rejoin at publish; the GIF at the top of this README | `sleep_ms` 1500, `jitter` true, `fail_pct` 0 |
 | `demo.pipeline` | the original small example: extract → 6 parallel transform steps → load → report | `fail_part` |
 | `demo.etl_nightly` | generate source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows`, `step_sleep_ms` 0 |
 | `demo.matview_refresh` | dependent materialized views refreshed in order, independent ones in parallel, then a snapshot | `sleep_ms` 0 |
@@ -265,21 +270,15 @@ The async demos push their 100,000 tasks at 80,000–103,000 tasks/s.
 The console polls every 5 seconds, so its queries run constantly while a page
 is open. On a large task history they can compete with the orchestrator:
 
-* **Task counts are cached per minute.** The dashboard and throughput chart
-  read `pgflow_stats.task_minute`, maintained by `pgflow_stats.rollup()`,
-  which `pgflow_api.sql` registers as an async `LOOP` routine (PostgREST reads
-  are read only, so the readers can't maintain it). Each finished task is
-  counted once, keyed by `task_id` with a watermark; readers add only the live
-  tail (tasks above the watermark, mostly under a minute old). The rollup runs
-  every 5 seconds (every second while catching up), 50,000 task ids per run.
-  It adds about 15 µs per orchestrator cycle and a few milliseconds per run
-  during a 100k burst. With 4 million tasks of history, the chart query takes
-  about 1.6 ms and the dashboard about 3 ms (2.4 s and 0.18 s originally).
-  In an A/B test (100,000 `SELECT 0` tasks, 4 runs each, `ANALYZE` after
-  each push) throughput averaged 8,264 tasks/s with the rollup and 8,546
-  without, a 3% difference inside the run-to-run spread (7,564–9,255); the
-  median per-second rate was identical (9,680). Every cached count matched a
-  full scan (4.8 million tasks).
+* **Task counts come from pgasync.** The dashboard and throughput chart read
+  `async.task_minute` through `async.minute_counts()` (pgasync 3.0; see
+  [Task counts](../../async/README.md#task-counts) there): finished and failed
+  tasks per minute, counted once by the orchestrator, plus a live tail.
+  Housekeeping tasks (priority -99) aren't counted. With 4 million tasks of
+  history the chart query takes about 1.6 ms and the dashboard about 3 ms
+  (2.4 s and 0.18 s without the counts). Consoles before pgasync 3.0 kept
+  their own copy in a `pgflow_stats` schema; deploying the API removes it and
+  the async routines it registered.
 * **The Tasks grid reads by index.** It needs `async.interval_pretty()` to be
   `IMMUTABLE` (current pgasync); otherwise "latest 100 tasks" sorts the whole
   history (about 4 s on 700k tasks).
@@ -314,7 +313,7 @@ PostgREST, the web console and, if it's missing, the console API
 (`sql/pgflow_api.sql`). That takes three separate steps, each done by whoever
 is responsible for it:
 
-1. **Libraries** (their own deploy): pgasync 2.x and pgflow 2.x in the
+1. **Libraries** (their own deploy): pgasync 3.x and pgflow 2.x in the
    database. The console API checks the versions and refuses older ones.
 2. **Roles, once per server** (whoever administers roles; needs
    `CREATEROLE`, on RDS the master user). The console's five roles

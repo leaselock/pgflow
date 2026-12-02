@@ -10,7 +10,9 @@ pgflow is built on [pgasync](https://github.com/merlinm/pgasync), which runs
 the procedures in the background over dblink, on the orchestrator's own
 database or on any database it can reach. Like async, it is 100% SQL.
 
-![A running flow in the pgflow console: node graph coloured by status, node list and tasks](docs/screenshots/run-detail-running.png)
+![A flow run in the pgflow console: two extracts meet at validation, eight daily fact steps run in parallel, marts and statistics rejoin at publish](docs/screenshots/flow-run.gif)
+
+*`demo.showcase` running in the [web console](ui/README.md): nodes turn blue as they start and green as they finish.*
 
 ## Contents
 
@@ -39,6 +41,9 @@ database or on any database it can reach. Like async, it is 100% SQL.
   `all_steps_must_complete` per node.
 * **Run on any target async knows.** Callbacks can complete synchronously, or
   asynchronously through an external callback such as a Lambda function.
+* **Check arguments** against an optional JSON schema per flow, on the
+  server, for every run; the console turns the schema into a form (see
+  [Argument schemas](#argument-schemas)).
 * **Control runs:** priorities, timeouts, deferral (sensors), cancel and
   restart from any node.
 * **Draw flow diagrams** in graphviz, coloured by live status.
@@ -306,11 +311,12 @@ flow follows the scheme described in
   silence notices, so the "upgrading" notice only shows for plain scripts.)
 * **flow checks the pgasync version when the orchestrator starts.**
   `flow.async_startup()` refuses to start when pgasync's major version isn't
-  one this flow release supports (currently 1 and 2). flow and pgasync are versioned
+  one this flow release supports (currently 1, 2 and 3). flow and pgasync are versioned
   separately.
 
 | Version | Changes |
 |---|---|
+| 2.1 | works with pgasync 3.x |
 | 2.0 | `flow.control` records the installed version; `flow.flow_configuration.argument_schema` ([argument schemas](#argument-schemas)) |
 | 1.0 | first release (no version recorded) |
 
@@ -641,18 +647,22 @@ orchestrator. Access is role based: viewer, operator or admin.
 
 | | |
 |---|---|
-| ![Flow runs](docs/screenshots/flow-runs.png) | ![ETL run](docs/screenshots/run-detail-etl.png) |
-| Flow runs, filterable by flow and status | A finished nightly ETL run: per-day load steps, a tolerated failure edge |
+| ![Running flow](docs/screenshots/run-detail-running.png) | ![ETL run](docs/screenshots/run-detail-etl.png) |
+| A run in progress: the live graph, coloured by status | A finished nightly ETL run: per-day load steps, a tolerated failure edge |
+| ![Flow code](docs/screenshots/flow-code.png) | ![Run form](docs/screenshots/run-form.png) |
+| Code panel: node and step routines, found on the orchestrator or the targets, highlighted | Starting a run: a form built from the flow's argument schema, beside the JSON |
+| ![Flow runs](docs/screenshots/flow-runs.png) | ![Dashboard](docs/screenshots/dashboard.png) |
+| Flow runs, filterable by flow and status | Orchestrator dashboard |
 | ![Failed run](docs/screenshots/run-detail-failed.png) | ![Flows](docs/screenshots/flows.png) |
 | A failed run: the failing step's error, cancelled descendants | Configured flows |
 | ![Flow configuration](docs/screenshots/flow-config.png) | ![Flow editor](docs/screenshots/flow-editor.png) |
 | Flow configuration graph and node table | Flow editor (JSON, validated server-side) |
-| ![Tasks](docs/screenshots/tasks.png) | ![Dashboard](docs/screenshots/dashboard.png) |
-| Tasks across all flows | Orchestrator dashboard |
+| ![Tasks](docs/screenshots/tasks.png) | ![Targets and pools](docs/screenshots/targets.png) |
+| Tasks across all flows | Targets, pools and orchestrator settings |
 
 ## Demo flows
 
-`ui/sql/demo_flows.sql` installs 16 example flows (the Docker stack loads them
+`ui/sql/demo_flows.sql` installs 23 example flows (the Docker stack loads them
 by default). There are stress tests for both libraries: 10k-task fan-outs,
 wide and deep DAGs, sub-flow fan-out, pool contention and async callbacks.
 There are also common orchestration patterns: nightly ETL with a data-quality
