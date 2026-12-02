@@ -544,11 +544,12 @@ then any intermediates (certbot's `fullchain.pem`). The key is PEM and
 unencrypted (certbot's `privkey.pem`). TLS 1.2 and later.
 
 **Without Docker** (`local/pgflow-local.sh`): set both in `local/local.env`,
+as absolute paths (relative ones resolve from wherever the script is run),
 then `start`:
 
 ```sh
-PGFLOW_WEB_CERT=/etc/letsencrypt/live/flow.example.com/fullchain.pem
-PGFLOW_WEB_KEY=/etc/letsencrypt/live/flow.example.com/privkey.pem
+PGFLOW_WEB_CERT=/home/flow/certs/fullchain.pem
+PGFLOW_WEB_KEY=/home/flow/certs/privkey.pem
 ```
 
 `start` prints the `https://` URL, and `status` checks the console over
@@ -558,6 +559,42 @@ they don't load (a key that doesn't match the certificate, a half-written
 file), the console keeps serving the old certificate and logs why in
 `run/web.log`. `local/serve.py` takes the same files directly as `--cert` and
 `--key`.
+
+Running the console on a server this way:
+
+1. **Make the key readable by the console's user.** `serve.py` runs as
+   whoever runs `pgflow-local.sh`, and certbot keeps its files under
+   root-only directories (`/etc/letsencrypt/live` and `archive`). Copy them
+   out on every renewal with a deploy hook, which also reloads the console:
+
+   ```sh
+   #!/bin/sh
+   # /etc/letsencrypt/renewal-hooks/deploy/pgflow-console (chmod +x); certbot
+   # runs it as root after each renewal, with RENEWED_LINEAGE set
+   install -m 644 -o flow "$RENEWED_LINEAGE/fullchain.pem" /home/flow/certs/fullchain.pem
+   install -m 600 -o flow "$RENEWED_LINEAGE/privkey.pem" /home/flow/certs/privkey.pem
+   kill -HUP "$(cat /home/flow/pgflow/ui/local/run/web.pid)"
+   ```
+
+   Run it once by hand (`RENEWED_LINEAGE=/etc/letsencrypt/live/flow.example.com`)
+   for the first copy; the `kill` fails harmlessly while the console isn't
+   running yet.
+2. **Listen on the network:** `PGFLOW_WEB_HOST=0.0.0.0`. The console
+   listens on 127.0.0.1 by default.
+3. **Pick a port.** Ports below 1024 (443) need root, which the console
+   shouldn't run as. Keep 8080, or use `PGFLOW_WEB_PORT=8443`, and forward
+   443 to it in the firewall or load balancer if the URL should have no port.
+4. **Set a real `PGRST_JWT_SECRET`** (`openssl rand -base64 48`). The default
+   is public, and anyone who knows it can mint an admin token.
+5. **Choose `PGFLOW_ANON_ACCESS` deliberately**
+   ([Access without a token](#access-without-a-token)). `operator` lets
+   anyone who reaches the console change running work; `anon` makes every
+   user sign in with a token.
+6. **Keep it running:** `pgflow-local.sh start` launches background
+   processes. The orchestrator's runner retries `async.main()` on its own,
+   but PostgREST and the web server aren't restarted if they exit, and
+   nothing starts again after a reboot. Run `start` from a systemd unit or
+   an `@reboot` cron entry, and watch `status`.
 
 **Docker:** layer `deploy/docker-compose.tls.yml` on either compose file. It
 mounts `deploy/nginx-tls.conf` in place of `nginx.conf`, and the two files
