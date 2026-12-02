@@ -311,11 +311,12 @@ flow follows the scheme described in
   silence notices, so the "upgrading" notice only shows for plain scripts.)
 * **flow checks the pgasync version when the orchestrator starts.**
   `flow.async_startup()` refuses to start when pgasync's major version isn't
-  one this flow release supports (currently 1, 2 and 3). flow and pgasync are versioned
+  one this flow release supports (currently 1 to 4). flow and pgasync are versioned
   separately.
 
 | Version | Changes |
 |---|---|
+| 2.2 | works with pgasync 4.x |
 | 2.1 | works with pgasync 3.x |
 | 2.0 | `flow.control` records the installed version; `flow.flow_configuration.argument_schema` ([argument schemas](#argument-schemas)) |
 | 1.0 | first release (no version recorded) |

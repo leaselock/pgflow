@@ -754,7 +754,8 @@ function renderOrchestrator(el, s, reload) {
     <dl class="kv">
       <dt>PID</dt><dd>${esc(s.server_pid ?? '-')} ${s.uptime ? `<span class="muted">up ${esc(String(s.uptime).split('.')[0])}</span>` : ''}</dd>
       <dt>Workers</dt><dd>${esc(s.running_workers)} busy / ${esc(s.workers)} slots</dd>
-      <dt>Tasks</dt><dd>${esc(s.pending_tasks)} pending, ${esc(s.running_tasks)} running, ${esc(s.yielded_tasks)} yielded</dd>
+      <dt>Tasks</dt><dd>${esc(capped(s.pending_tasks, 100000))} pending, ${esc(s.running_tasks)} running, ${esc(s.yielded_tasks)} yielded</dd>
+      ${snapshotRow(s)}
       <dt>Loop time</dt><dd>${esc(s.loop_time_recent || s.loop_time || '-')}${s.loop_timing ? ` <span class="muted mono" style="font-size:11.5px" title="microseconds per loop segment">[${Object.entries(s.loop_timing).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(' · ')}]</span>` : ''}${s.tasks_per_sec !== null && s.tasks_per_sec !== undefined ? ` <span class="muted">(${esc(s.tasks_per_sec)} tasks/sec)</span>` : ''}</dd>
       ${s.longest_running_task_id ? `<dt>Longest task</dt><dd><a href="#/tasks/${s.longest_running_task_id}">#${s.longest_running_task_id}</a> for ${esc(s.longest_running_task_duration)}</dd>` : ''}
       <dt>Last message</dt><dd class="mono">${esc(s.last_message)}</dd>
@@ -1895,6 +1896,24 @@ async function pageTask(id) {
 }
 
 /* ---------- targets, pools, workers, configuration */
+
+/* The oldest snapshot in the database (async 4.0's v_server_info): while
+   one is held, vacuum can't clean up after the orchestrator and every cycle
+   slows down.  Shown once it's 10 seconds old, flagged after a minute. */
+function snapshotRow(s) {
+  if (!s.oldest_snapshot_age) return '';
+  const secs = intervalSeconds(s.oldest_snapshot_age);
+  if (secs < 10) return '';
+  const who = s.oldest_snapshot_kind === 'session'
+    ? `pid ${esc(s.oldest_snapshot_pid)}, ${esc(s.oldest_snapshot_user || '?')}`
+    : `${esc(s.oldest_snapshot_kind)} ${esc(s.oldest_snapshot_query || '')}`;
+  return `<dt>Oldest snapshot</dt><dd class="${secs >= 60 ? 'err-text' : ''}" title="${esc(s.oldest_snapshot_query || '')}">${esc(String(s.oldest_snapshot_age).split('.')[0])} <span class="muted">(${who})${secs >= 60 ? ' holding back vacuum' : ''}</span></dd>`;
+}
+/* PostgREST renders an interval as text: "HH:MM:SS[.frac]", maybe "N days" */
+function intervalSeconds(v) {
+  const m = String(v).match(/(?:(\d+) days? )?(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  return m ? (+(m[1] || 0)) * 86400 + (+m[2]) * 3600 + (+m[3]) * 60 + (+m[4]) : 0;
+}
 
 /* counts the API stops at cap + 1 (queued tasks, read from an index):
  * show "10,000+" rather than a misleadingly exact number */

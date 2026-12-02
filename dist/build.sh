@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # versions an extension may be updated from: add each version when released
-RELEASED="1.0 2.0"
+RELEASED="1.0 2.0 2.1"
 
 version=$(sed -n "s/^UPDATE flow.control SET version = '\(.*\)';$/\1/p" ../flow.sql)
 [ -n "$version" ] || { echo "build.sh: version not found at the end of flow.sql" >&2; exit 1; }

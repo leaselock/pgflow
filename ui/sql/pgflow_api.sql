@@ -36,7 +36,7 @@
 
 \set ON_ERROR_STOP 1
 
-/* The API is built on pgasync 3.1+ and pgflow 2.x (version stamps, argument
+/* The API is built on pgasync 4.x and pgflow 2.x (version stamps, argument
  * schemas, synchronous_commit, pgasync's task counts, ...).  Refuse cleanly
  * on older libraries rather than failing partway through.
  */
@@ -57,11 +57,10 @@ BEGIN
     SELECT COALESCE(version, '1.0') INTO _flow FROM flow.control;
   END IF;
 
-  IF ARRAY[split_part(COALESCE(_async, '1.0'), '.', 1)::INT,
-      COALESCE(NULLIF(split_part(COALESCE(_async, '1.0'), '.', 2), '')::INT, 0)] < ARRAY[3, 1]
+  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 4
     OR split_part(_flow, '.', 1)::INT < 2
   THEN
-    RAISE EXCEPTION 'pgflow_api needs pgasync 3.1 or later and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
+    RAISE EXCEPTION 'pgflow_api needs pgasync 4.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
       COALESCE(_async, '1.0'), _flow;
   END IF;
 END;
@@ -123,6 +122,17 @@ BEGIN
       AND column_name = 'arguments')
   THEN
     DROP VIEW pgflow_api.flow_runs CASCADE;
+  END IF;
+
+  /* async 4.0's v_server_info adds columns (the oldest snapshot), which
+   * land in the middle of server_info (s.*) */
+  IF to_regclass('pgflow_api.server_info') IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'pgflow_api' AND table_name = 'server_info'
+        AND column_name = 'oldest_snapshot_age')
+  THEN
+    DROP VIEW pgflow_api.server_info CASCADE;
   END IF;
 
   /* tasks entered per target moved to target_activity */
