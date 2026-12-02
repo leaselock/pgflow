@@ -1963,9 +1963,27 @@ async function pageTargets() {
       });
       keepScroll('#pools', table(pools, [
         { label: 'Pool', render: r => `${esc(r.concurrency_pool)}${r.is_target_pool ? ' <span class="muted">(target)</span>' : ''}` },
-        { label: 'Usage', render: r => `<div style="display:flex;gap:8px;align-items:center"><div class="bar-fill"><div style="width:${Math.min(100, 100 * r.workers / Math.max(1, r.max_workers))}%"></div></div>${r.workers}/${r.max_workers}</div>` },
+        { label: 'Usage', render: r => { const lim = r.pool_limit ?? r.max_workers;
+          return `<div style="display:flex;gap:8px;align-items:center"><div class="bar-fill"><div style="width:${Math.min(100, 100 * r.workers / Math.max(1, lim))}%"></div></div>${r.workers}/${lim}${r.limit_overridden ? ` <span class="muted" title="set for now, until the orchestrator restarts">(set; configured ${r.max_workers})</span>` : ''}</div>`; } },
         { label: 'Pending', cls: 'num', render: r => capped(r.pending_tasks, 10000) },
+        { label: '', render: r => can.operate() ? `<button class="small" data-limit="${esc(r.concurrency_pool)}">Set limit</button>` : '' },
       ]));
+      $$('[data-limit]').forEach(b => b.onclick = () => {
+        const p = pools.find(x => x.concurrency_pool === b.dataset.limit);
+        let reset = false;
+        const form = modal(`<h3>Set limit: ${esc(p.concurrency_pool)}</h3>
+          <div class="muted">How many workers the pool may use, starting now, until the orchestrator restarts. Lowering it doesn't stop running tasks. The configured limit is ${esc(p.max_workers)}.</div>
+          <label class="field"><span>Workers</span><input name="n" type="number" min="0" required value="${esc(p.pool_limit ?? p.max_workers)}"></label>
+          <div class="form-error err-text"></div>
+          <div class="buttons"><button value="cancel" formnovalidate>Close</button>${p.limit_overridden ? '<button value="reset" formnovalidate data-reset>Use configured</button>' : ''}<button class="primary" value="ok">Apply</button></div>`,
+          async fd => {
+            const n = await api.rpc('set_pool_limit', { _concurrency_pool: p.concurrency_pool, _max_workers: reset ? null : Number(fd.get('n')) });
+            toast(`${p.concurrency_pool}: limit ${n}${reset ? ' (configured)' : ' until restart'}`);
+            load();
+          });
+        const rb = $('[data-reset]', form);
+        if (rb) rb.addEventListener('click', () => { reset = true; });
+      });
       keepScroll('#workers', table(workers, [
         { key: 'slot', label: 'Slot', cls: 'num' },
         { key: 'target', label: 'Target' },

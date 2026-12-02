@@ -27,7 +27,7 @@ browser ──> nginx (web/ + /api proxy) ──> PostgREST ──> pgflow_api �
 | Flow runs | filterable list, run detail with a live DAG (status‑colored), node and step tables, errors, child flows, library graphviz source | run a flow (arguments, priority, node subset), cancel, re‑run, restart from a node, set flow/step priority | |
 | Flows | configured flows, dependency graph, node settings, recent runs | run | create / edit flow configuration (JSON with live graph preview, validation and cycle check) |
 | Tasks | filter by state, failed, target, flow, query text, source; async's internal plumbing tasks (`async.self`) hidden unless "show internal" is ticked; task detail | finish / fail / cancel tasks (bulk), restart standalone tasks | push ad‑hoc tasks |
-| Targets & pools | targets with load stats, pool usage, workers, orchestrator settings | | edit the async configuration (control, targets, pools), test target connections, toggle debug log |
+| Targets & pools | targets with load stats, pool usage (limit in force, and whether it was set for now), workers, orchestrator settings | set a pool's limit until the orchestrator restarts (or back to the configured one) | edit the async configuration (control, targets, pools), test target connections, toggle debug log |
 | Server log | live tail with filter (`async.tail_once`) | | |
 
 ### Screenshots
@@ -313,7 +313,7 @@ PostgREST, the web console and, if it's missing, the console API
 (`sql/pgflow_api.sql`). That takes three separate steps, each done by whoever
 is responsible for it:
 
-1. **Libraries** (their own deploy): pgasync 3.x and pgflow 2.x in the
+1. **Libraries** (their own deploy): pgasync 3.1 or later and pgflow 2.x in the
    database. The console API checks the versions and refuses older ones.
 2. **Roles, once per server** (whoever administers roles; needs
    `CREATEROLE`, on RDS the master user). The console's five roles

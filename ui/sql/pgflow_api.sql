@@ -36,7 +36,7 @@
 
 \set ON_ERROR_STOP 1
 
-/* The API is built on pgasync 3.x and pgflow 2.x (version stamps, argument
+/* The API is built on pgasync 3.1+ and pgflow 2.x (version stamps, argument
  * schemas, synchronous_commit, pgasync's task counts, ...).  Refuse cleanly
  * on older libraries rather than failing partway through.
  */
@@ -57,10 +57,11 @@ BEGIN
     SELECT COALESCE(version, '1.0') INTO _flow FROM flow.control;
   END IF;
 
-  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 3
+  IF ARRAY[split_part(COALESCE(_async, '1.0'), '.', 1)::INT,
+      COALESCE(NULLIF(split_part(COALESCE(_async, '1.0'), '.', 2), '')::INT, 0)] < ARRAY[3, 1]
     OR split_part(_flow, '.', 1)::INT < 2
   THEN
-    RAISE EXCEPTION 'pgflow_api needs pgasync 3.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
+    RAISE EXCEPTION 'pgflow_api needs pgasync 3.1 or later and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
       COALESCE(_async, '1.0'), _flow;
   END IF;
 END;
@@ -582,7 +583,11 @@ CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
           AND r.concurrency_pool = cp.concurrency_pool
         LIMIT 10001
       ) x
-    ) AS pending_tasks
+    ) AS pending_tasks,
+    /* the limit async enforces: the configured one, unless set for now
+     * with async.set_pool_limit() (until the orchestrator restarts) */
+    COALESCE(cpt.max_workers, cp.max_workers) AS pool_limit,
+    COALESCE(cpt.max_workers <> cp.max_workers, false) AS limit_overridden
   FROM async.concurrency_pool cp
   LEFT JOIN async.concurrency_pool_tracker cpt USING (concurrency_pool);
 
@@ -1258,6 +1263,27 @@ BEGIN
 END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
 
+/* Set a concurrency pool's limit for now (async.set_pool_limit(): until the
+ * orchestrator restarts), or NULL for the configured one.  Returns the limit
+ * in force.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.set_pool_limit(
+  _concurrency_pool TEXT,
+  _max_workers INT) RETURNS INT AS
+$$
+BEGIN
+  PERFORM pgflow_api.require('operator');
+
+  IF NOT EXISTS (
+    SELECT 1 FROM async.concurrency_pool WHERE concurrency_pool = _concurrency_pool)
+  THEN
+    RAISE EXCEPTION 'no concurrency pool %', _concurrency_pool;
+  END IF;
+
+  RETURN async.set_pool_limit(_concurrency_pool, _max_workers);
+END;
+$$ LANGUAGE PLPGSQL SECURITY DEFINER;
+
 CREATE OR REPLACE FUNCTION pgflow_api.restart_task(_task_id BIGINT)
   RETURNS VOID AS
 $$
@@ -1767,6 +1793,7 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.set_step_priority(BIGINT, BIGINT, INT),
   pgflow_api.cancel_tasks(BIGINT[], TEXT),
   pgflow_api.restart_task(BIGINT),
+  pgflow_api.set_pool_limit(TEXT, INT),
   pgflow_api.finish_tasks(BIGINT[], BOOL, TEXT),
   pgflow_api.pause_orchestrator(),
   pgflow_api.resume_orchestrator()
