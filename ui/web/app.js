@@ -1850,6 +1850,8 @@ async function pageFlows() {
   };
   if ($('#run-sel')) $('#run-sel').onclick = () => {
     const flows = [...picked].sort();
+    /* one flow: the usual run dialog, where its arguments can be changed */
+    if (flows.length === 1) { runFlowDialog(flows[0]); return; }
     confirmDialog(`Run ${flows.length} ${flows.length === 1 ? 'flow' : 'flows'}`,
       `Start a run of each, with its default arguments:<ul class="run-list">${flows.map(f => `<li>${esc(f)}</li>`).join('')}</ul>`,
       'Run', async () => {
