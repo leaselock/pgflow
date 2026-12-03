@@ -17,6 +17,7 @@ database or on any database it can reach. Like async, it is 100% SQL.
 ## Contents
 
 * [Features](#features)
+* [Why pgflow?](#why-pgflow)
 * [Concepts](#concepts)
 * [Requirements](#requirements)
 * [Installation](#installation)
@@ -27,6 +28,7 @@ database or on any database it can reach. Like async, it is 100% SQL.
 * [Monitoring](#monitoring)
 * [Web console](#web-console)
 * [Demo flows](#demo-flows)
+* [Current state and open research](#current-state-and-open-research)
 * [Known limitations](#known-limitations)
 * [FAQ](#faq)
 
@@ -49,6 +51,35 @@ database or on any database it can reach. Like async, it is 100% SQL.
 * **Draw flow diagrams** in graphviz, coloured by live status.
 * **Few dependencies:** nothing beyond pgasync and dblink.
 * **Simple configuration and usage**, plus an optional web console.
+
+## Why pgflow?
+
+pgflow is a workflow engine that lives in the database it orchestrates. The
+reasons are pgasync's (see
+[Why do this in the database?](https://github.com/merlinm/pgasync#why-do-this-in-the-database)):
+no infrastructure beyond PostgreSQL, the record of intent next to the data,
+state that is queryable, and the database calling services rather than
+being called by them. On top of that, pgflow brings:
+
+* **Flows are data.** A flow's definition is JSON in a table and each run is
+  a row, so runs can be started, inspected, reprioritized and cancelled with
+  SQL, from a trigger, a `pg_cron` job or another flow. Cancelling a run of
+  hundreds of nodes, child flows included, is one call.
+* **Dependencies that understand databases.** Each node runs on a target with
+  its own concurrency limit, so a graph that fans out to ten shard servers
+  never asks more of each server than it's configured to take.
+* **Large graphs stay manageable.** A flow node turns part of the graph into a
+  flow of its own, configured, run and watched on its own, and
+  `steps_to_flow` fans a list of work out into child flows that are admitted
+  before they reach any target.
+
+**Who it's for.** The same fleets as pgasync: dependency-ordered SQL work over
+dozens or hundreds of PostgreSQL databases (warehouse loads, KPI batches,
+partition maintenance, per-tenant processing) by people who would rather keep
+it in SQL than run a separate scheduler. `demo.fake_page` in the
+[demo flows](#demo-flows) is a representative shape: a warehouse controller
+partitioning work out to ten shard servers per KPI block, with a gate on each
+block.
 
 ## Concepts
 
@@ -723,6 +754,25 @@ gate, ordered materialized-view refreshes, partition maintenance, chunked
 backfills, per-tenant sub-flows, sensors, timeouts with cleanup and
 best-effort fan-out, and flow nodes nested two levels deep (`demo.nested`). `SELECT * FROM demo.catalog` lists them with their
 arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) describes each one.
+
+## Current state and open research
+
+pgflow runs on pgasync and shares its open questions: susceptibility to bloat
+when maintenance is interrupted under high volume (the principal one), a
+single orchestrator with no failover, and inline retention. See pgasync's
+[Current state and open research](https://github.com/merlinm/pgasync#current-state-and-open-research).
+Specific to pgflow:
+
+* **Bookkeeping costs throughput.** Every step also updates its flow's state,
+  so flows keep a third to two thirds of the raw async rate depending on the
+  graph's shape (about 6,800 steps/s fanned out from one node, about 3,300
+  over a 100 node tree, about 220 child flows/s; see pgasync's
+  [Performance](https://github.com/merlinm/pgasync#performance)). For work
+  that takes seconds to minutes per step, this is rarely the limit.
+* **Synchronous and asynchronous targets trade guarantees against scale**, as
+  in pgasync: a synchronous node's state is exactly its connection's, while
+  asynchronous-finish targets (flow nodes, external callbacks) scale further
+  and rely on timeouts and callbacks to reconcile.
 
 ## Known limitations
 
