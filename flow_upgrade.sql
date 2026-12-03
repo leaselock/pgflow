@@ -86,6 +86,17 @@ BEGIN
   THEN
     ALTER TABLE flow.node ADD COLUMN IF NOT EXISTS node_to_flow TEXT;
     ALTER TABLE flow.flow ADD COLUMN IF NOT EXISTS succeeded BOOL;
+
+    /* child runs that lost their parent run to a race in create_flow()
+     * (see flow.create_child_flow()), while their parent task is still on
+     * record */
+    UPDATE flow.flow c SET parent_flow_id = (t.task_data->>'flow_id')::BIGINT
+    FROM async.task t
+    WHERE
+      c.parent_flow_id IS NULL
+      AND c.parent_task_id IS NOT NULL
+      AND t.task_id = c.parent_task_id
+      AND t.task_data->>'flow_id' IS NOT NULL;
   END IF;
 
   UPDATE flow.control SET version = '3.0';

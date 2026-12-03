@@ -86,6 +86,17 @@ BEGIN
   THEN
     ALTER TABLE flow.node ADD COLUMN IF NOT EXISTS node_to_flow TEXT;
     ALTER TABLE flow.flow ADD COLUMN IF NOT EXISTS succeeded BOOL;
+
+    /* child runs that lost their parent run to a race in create_flow()
+     * (see flow.create_child_flow()), while their parent task is still on
+     * record */
+    UPDATE flow.flow c SET parent_flow_id = (t.task_data->>'flow_id')::BIGINT
+    FROM async.task t
+    WHERE
+      c.parent_flow_id IS NULL
+      AND c.parent_task_id IS NOT NULL
+      AND t.task_id = c.parent_task_id
+      AND t.task_data->>'flow_id' IS NOT NULL;
   END IF;
 
   UPDATE flow.control SET version = '3.0';
@@ -466,7 +477,7 @@ BEGIN
   WHERE 
     flow_id = _flow_id
     AND processed IS NULL
-    AND force_priority != _priority;  
+    AND force_priority IS DISTINCT FROM _priority;
 
   /* adjust flow */
   UPDATE flow.v_flow_task SET priority = _priority 
@@ -698,10 +709,54 @@ BEGIN
     RAISE EXCEPTION 'node % is not configured with node_to_flow', _node;
   END IF;
 
+  flow_id := flow.create_child_flow(_child, _arguments, _flow_id, _task_id);
+END;
+$$ LANGUAGE PLPGSQL;
+
+/* creates a child run of a task in run _parent_flow_id: the run of a
+ * 'node_to_flow' node or of a 'steps_to_flow' step.  The parent run is given
+ * rather than looked up from the parent task: the task runs as soon as the
+ * orchestrator sends it, which can be before the orchestrator commits it, so
+ * create_flow() may not see it yet.  Without the parent run, cancels and
+ * priority changes would not reach the child run.  The child runs at
+ * _force_priority, else at the parent run's forced priority, if any.
+ */
+CREATE OR REPLACE FUNCTION flow.create_child_flow(
+  _flow TEXT,
+  _arguments JSONB,
+  _parent_flow_id BIGINT,
+  _parent_task_id BIGINT,
+  _force_priority INT DEFAULT NULL,
+  flow_id OUT BIGINT) RETURNS BIGINT AS
+$$
+BEGIN
+  IF (SELECT client_only FROM async.client_control)
+  THEN
+    SELECT INTO flow_id * FROM dblink(
+      async.server(),
+      format(
+        'SELECT * FROM flow.create_child_flow(%s, %s, %s, %s, %s)',
+        quote_literal(_flow),
+        quote_nullable(_arguments),
+        _parent_flow_id,
+        _parent_task_id,
+        quote_nullable(_force_priority)))
+      AS R(V BIGINT);
+    RETURN;
+  END IF;
+
   flow_id := flow.create_flow(
-    _child,
+    _flow,
     COALESCE(_arguments, '{}'),
-    _parent_task_id := _task_id);
+    _parent_task_id := _parent_task_id,
+    _force_priority := COALESCE(
+      _force_priority,
+      (SELECT p.force_priority FROM flow.flow p WHERE p.flow_id = _parent_flow_id)));
+
+  UPDATE flow.flow c SET parent_flow_id = _parent_flow_id
+  WHERE
+    c.flow_id = create_child_flow.flow_id
+    AND c.parent_flow_id IS NULL;
 END;
 $$ LANGUAGE PLPGSQL;
 

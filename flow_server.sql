@@ -421,9 +421,10 @@ $$
     END
   WHERE _steps_to_flow IS NULL OR flow.is_node(_step_arguments)
   UNION ALL SELECT format(
-    'SELECT flow.create_flow(%s, %s::jsonb, _parent_task_id := ##flow.TASK_ID##, _force_priority := %s)',
+    'SELECT flow.create_child_flow(%s, %s::jsonb, %s, ##flow.TASK_ID##, %s)',
     quote_literal(_steps_to_flow),
     quote_literal(_step_arguments),
+    _flow_id,
     quote_nullable(_priority))
   WHERE NOT (_steps_to_flow IS NULL OR flow.is_node(_step_arguments))
 $$ LANGUAGE SQL IMMUTABLE;
