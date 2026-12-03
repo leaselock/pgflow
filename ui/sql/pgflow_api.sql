@@ -722,7 +722,8 @@ CREATE OR REPLACE VIEW pgflow_api.flow_run_nodes AS
     s.all_steps_must_complete,
     s.run_time,
     s.changed,
-    s.in_progress
+    s.in_progress,
+    s.steps_yielded
   FROM flow.v_flow_node_status s;
 
 CREATE OR REPLACE VIEW pgflow_api.flow_run_dependencies AS

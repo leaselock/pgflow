@@ -123,7 +123,10 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         super().finish_request(request, client_address)
 
     def redirect_to_https(self, sock):
-        # what nginx does (error_page 497): the same host, port and path
+        # what nginx does (error_page 497): the same host, port and path.
+        # 308, not 301: browsers follow a 301 for a POST with a GET and no
+        # body, so a console page still open over http would call the API
+        # without its arguments; a 308 repeats the method and body
         head = b''
         while b'\r\n\r\n' not in head and len(head) < 16384:
             chunk = sock.recv(4096)
@@ -138,7 +141,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
             sock.sendall(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
             return
         location = b'https://' + host + parts[1]
-        sock.sendall(b'HTTP/1.1 301 Moved Permanently\r\nLocation: ' + location +
+        sock.sendall(b'HTTP/1.1 308 Permanent Redirect\r\nLocation: ' + location +
                      b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
 
     def handle_error(self, request, client_address):

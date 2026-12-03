@@ -147,6 +147,46 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+/* An argument as a number: from the run's arguments, else the default in
+ * the flow's own argument_schema (schema defaults only pre-fill the
+ * console's form; a run started from SQL or the API doesn't get them), else
+ * NULL.  Costs a catalog lookup, so the stress flows don't use it.
+ */
+CREATE OR REPLACE FUNCTION demo.arg_text_or_default(
+  _args flow.callback_arguments_t, _key TEXT) RETURNS TEXT AS
+$$
+  SELECT COALESCE(
+    demo.args(_args)->>_key,
+    (SELECT c.argument_schema #>> ARRAY['properties', _key, 'default']
+     FROM flow.flow_configuration c
+     WHERE c.flow = _args.flow));
+$$ LANGUAGE SQL STABLE;
+
+CREATE OR REPLACE FUNCTION demo.arg_or_default(
+  _args flow.callback_arguments_t, _key TEXT) RETURNS FLOAT8 AS
+$$
+  SELECT demo.arg_text_or_default(_args, _key)::FLOAT8;
+$$ LANGUAGE SQL STABLE;
+
+/* Pace a demo so a run can be watched in the console: sleep about pace_ms
+ * (uniform 0.5x..1.5x), times _share (steps pass 0.5: they run in parallel
+ * waves).  pace_ms comes from the arguments, else the default in the flow's
+ * own argument_schema, else 0; pace_ms 0 runs at full speed.  The stress
+ * flows never call this.
+ */
+CREATE OR REPLACE PROCEDURE demo.pace(
+  _args flow.callback_arguments_t, _share FLOAT8 DEFAULT 1) AS
+$$
+DECLARE
+  _ms FLOAT8 := COALESCE(demo.arg_or_default(_args, 'pace_ms'), 0) * _share;
+BEGIN
+  IF _ms > 0
+  THEN
+    PERFORM pg_sleep(_ms * (0.5 + random()) / 1000.0);
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
 /* raise a simulated failure with probability pct/100 */
 CREATE OR REPLACE PROCEDURE demo.maybe_fail(_pct FLOAT8, _what TEXT DEFAULT 'work') AS
 $$
@@ -1516,6 +1556,7 @@ DECLARE
   _orders INT := demo.arg_int(_args, 'orders', 20000);
   _days INT := demo.arg_int(_args, 'days', 14);
 BEGIN
+  CALL demo.pace(_args);
   INSERT INTO demo_wh.src_customer(customer_id, name, region, updated_at)
   SELECT
     c,
@@ -1544,6 +1585,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.etl_extract_customers(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   TRUNCATE demo_wh.stg_customer;
   INSERT INTO demo_wh.stg_customer SELECT * FROM demo_wh.src_customer;
 END;
@@ -1552,6 +1594,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.etl_extract_orders(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   TRUNCATE demo_wh.stg_order;
   INSERT INTO demo_wh.stg_order
   SELECT * FROM demo_wh.src_order
@@ -1574,6 +1617,7 @@ DECLARE
   _orphans BIGINT;
   _orders BIGINT;
 BEGIN
+  CALL demo.pace(_args);
   SELECT count(*) INTO _orders FROM demo_wh.stg_order;
   IF _orders = 0
   THEN
@@ -1595,6 +1639,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.etl_load_dim(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   INSERT INTO demo_wh.dim_customer(customer_id, name, region)
   SELECT customer_id, name, region FROM demo_wh.stg_customer
   ON CONFLICT (customer_id) DO UPDATE SET
@@ -1612,6 +1657,7 @@ $$
 DECLARE
   _days JSONB[];
 BEGIN
+  CALL demo.pace(_args);
   SELECT array_agg(jsonb_build_object('day', d) ORDER BY d) INTO _days
   FROM (SELECT DISTINCT order_ts::DATE AS d FROM demo_wh.stg_order) q;
 
@@ -1628,6 +1674,7 @@ $$
 DECLARE
   _day DATE := (_args.step_arguments->>'day')::DATE;
 BEGIN
+  CALL demo.pace(_args, 0.5);
   CALL demo.sleep_ms(demo.arg_num(_args, 'step_sleep_ms', 0));
 
   DELETE FROM demo_wh.fact_order WHERE order_day = _day;
@@ -1642,6 +1689,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.etl_refresh_marts(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   REFRESH MATERIALIZED VIEW demo_wh.mv_daily_sales;
   REFRESH MATERIALIZED VIEW demo_wh.mv_region_daily;
 END;
@@ -1650,6 +1698,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.etl_analyze(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   ANALYZE demo_wh.dim_customer;
   ANALYZE demo_wh.fact_order;
 END;
@@ -1658,6 +1707,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.etl_publish(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   INSERT INTO demo_wh.etl_run_log(flow_id, orders_loaded, customers_loaded, notes)
   SELECT _args.flow_id,
     (SELECT count(*) FROM demo_wh.stg_order),
@@ -1681,9 +1731,10 @@ BEGIN
         "customers": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 500, "description": "customers to generate"},
         "max_source_orders": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 200000, "description": "cap on the source table"},
         "inject_bad_rows": {"type": "boolean", "default": false, "description": "add rows that fail the data quality gate"},
-        "step_sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per fact load step (ms)"}
+        "step_sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per fact load step (ms)"},
+        "pace_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 2500, "description": "average time each node takes, to watch it in the console (ms; steps take half; 0 = full speed)"}
       },
-      "x-order": ["orders", "days", "customers", "max_source_orders", "inject_bad_rows", "step_sleep_ms"],
+      "x-order": ["orders", "days", "customers", "max_source_orders", "inject_bad_rows", "step_sleep_ms", "pace_ms"],
       "additionalProperties": false
     },
     "nodes": [
@@ -1727,6 +1778,7 @@ $$
 DECLARE
   _mv TEXT := 'demo_wh.' || replace(split_part(_args.node, '.', 2), 'mvr_', 'mv_');
 BEGIN
+  CALL demo.pace(_args);
   CALL demo.sleep_ms(demo.arg_num(_args, 'sleep_ms', 0));
   EXECUTE 'REFRESH MATERIALIZED VIEW ' || _mv;
 END;
@@ -1735,6 +1787,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.mv_snapshot(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   INSERT INTO demo_wh.dashboard_snapshot(
     flow_id, revenue_30d, orders_30d, top_region, customers_with_orders)
   SELECT
@@ -1756,9 +1809,10 @@ BEGIN
       "type": "object",
       "description": "refresh materialized views in dependency order",
       "properties": {
-        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per refresh (ms)"}
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per refresh (ms)"},
+        "pace_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 5000, "description": "average time each node takes, to watch it in the console (ms; steps take half; 0 = full speed)"}
       },
-      "x-order": ["sleep_ms"],
+      "x-order": ["sleep_ms", "pace_ms"],
       "additionalProperties": false
     },
     "nodes": [
@@ -1790,6 +1844,7 @@ $cfg$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.pm_ensure_parent(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   CREATE TABLE IF NOT EXISTS demo_wh.event
   (
     event_id BIGSERIAL,
@@ -1805,6 +1860,7 @@ $$
 DECLARE
   _steps JSONB[];
 BEGIN
+  CALL demo.pace(_args);
   SELECT array_agg(jsonb_build_object('day', d::DATE) ORDER BY d) INTO _steps
   FROM generate_series(
     current_date - demo.arg_int(_args, 'history_days', 21),
@@ -1820,6 +1876,7 @@ $$
 DECLARE
   _day DATE := (_args.step_arguments->>'day')::DATE;
 BEGIN
+  CALL demo.pace(_args, 0.5);
   EXECUTE format(
     'CREATE TABLE IF NOT EXISTS demo_wh.%I PARTITION OF demo_wh.event '
     'FOR VALUES FROM (%L) TO (%L)',
@@ -1830,6 +1887,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.pm_ingest_today(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   INSERT INTO demo_wh.event(event_day, kind, payload)
   SELECT
     current_date,
@@ -1844,6 +1902,7 @@ $$
 DECLARE
   _steps JSONB[];
 BEGIN
+  CALL demo.pace(_args);
   SELECT array_agg(jsonb_build_object('partition', c.relname) ORDER BY c.relname)
   INTO _steps
   FROM pg_inherits i
@@ -1867,6 +1926,7 @@ $$
 DECLARE
   _part TEXT := _args.step_arguments->>'partition';
 BEGIN
+  CALL demo.pace(_args, 0.5);
   IF to_regclass('demo_wh.' || quote_ident(_part)) IS NOT NULL
   THEN
     EXECUTE format('ALTER TABLE demo_wh.event DETACH PARTITION demo_wh.%I', _part);
@@ -1878,6 +1938,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.pm_analyze(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   ANALYZE demo_wh.event;
 END;
 $$ LANGUAGE plpgsql;
@@ -1894,9 +1955,10 @@ BEGIN
         "days_ahead": {"type": "integer", "minimum": 0, "maximum": 366, "default": 7, "description": "partitions to create ahead"},
         "history_days": {"type": "integer", "minimum": 0, "maximum": 3660, "default": 21, "description": "days of history to create on first run"},
         "retain_days": {"type": "integer", "minimum": 1, "maximum": 3660, "default": 14, "description": "drop partitions older than this"},
-        "rows": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 5000, "description": "rows to ingest into today's partition"}
+        "rows": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 5000, "description": "rows to ingest into today's partition"},
+        "pace_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 3000, "description": "average time each node takes, to watch it in the console (ms; steps take half; 0 = full speed)"}
       },
-      "x-order": ["days_ahead", "history_days", "retain_days", "rows"],
+      "x-order": ["days_ahead", "history_days", "retain_days", "rows", "pace_ms"],
       "additionalProperties": false
     },
     "nodes": [
@@ -1930,6 +1992,7 @@ $$
 DECLARE
   _rows INT := demo.arg_int(_args, 'rows', 200000);
 BEGIN
+  CALL demo.pace(_args);
   CREATE TABLE IF NOT EXISTS demo_wh.account
   (
     account_id BIGINT PRIMARY KEY,
@@ -1957,6 +2020,7 @@ DECLARE
   _chunk INT := demo.arg_int(_args, 'chunk', 10000);
   _steps JSONB[];
 BEGIN
+  CALL demo.pace(_args);
   SELECT array_agg(jsonb_build_object('from', lo, 'to', lo + _chunk - 1) ORDER BY lo)
   INTO _steps
   FROM generate_series(
@@ -1974,6 +2038,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.bf_chunk(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args, 0.5);
   CALL demo.sleep_ms(demo.arg_num(_args, 'sleep_ms', 0));
   UPDATE demo_wh.account
   SET balance_cents = (balance * 100)::BIGINT
@@ -1989,6 +2054,7 @@ $$
 DECLARE
   _missing BIGINT;
 BEGIN
+  CALL demo.pace(_args);
   SELECT count(*) INTO _missing FROM demo_wh.account WHERE balance_cents IS NULL;
   IF _missing > 0
   THEN
@@ -2000,6 +2066,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.bf_enforce(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args);
   ALTER TABLE demo_wh.account ALTER COLUMN balance_cents SET NOT NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -2015,9 +2082,10 @@ BEGIN
       "properties": {
         "rows": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 200000, "description": "rows in the table"},
         "chunk": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 10000, "description": "rows per chunk step"},
-        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per chunk (ms)"}
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 0, "description": "extra sleep per chunk (ms)"},
+        "pace_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 4000, "description": "average time each node takes, to watch it in the console (ms; steps take half; 0 = full speed)"}
       },
-      "x-order": ["rows", "chunk", "sleep_ms"],
+      "x-order": ["rows", "chunk", "sleep_ms", "pace_ms"],
       "additionalProperties": false
     },
     "nodes": [
@@ -2319,6 +2387,7 @@ DECLARE
     SELECT jsonb_build_object('partner', 'partner_' || lpad(p::TEXT, 3, '0'))
     FROM generate_series(1, demo.arg_int(_args, 'partners', 40)) p);
 BEGIN
+  CALL demo.pace(_args);
   CALL flow.push_steps(_args.flow_id, _args.node, _steps);
 END;
 $$ LANGUAGE plpgsql;
@@ -2326,6 +2395,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE demo.bef_notify(_args flow.callback_arguments_t) AS
 $$
 BEGIN
+  CALL demo.pace(_args, 0.5);
   CALL demo.sleep_ms(demo.arg_num(_args, 'latency_ms', 150));
   IF random() * 100 < demo.arg_num(_args, 'fail_pct', 15)
   THEN
@@ -2339,6 +2409,7 @@ $$
 DECLARE
   r RECORD;
 BEGIN
+  CALL demo.pace(_args);
   SELECT
     count(*) AS total,
     count(*) FILTER (WHERE failed) AS failed,
@@ -2365,9 +2436,10 @@ BEGIN
       "properties": {
         "partners": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 40, "description": "partners to notify"},
         "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 15, "description": "chance a notification fails (%)"},
-        "latency_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 150, "description": "average notification latency (ms)"}
+        "latency_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 150, "description": "average notification latency (ms)"},
+        "pace_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 6000, "description": "average time each node takes, to watch it in the console (ms; steps take half; 0 = full speed)"}
       },
-      "x-order": ["partners", "fail_pct", "latency_ms"],
+      "x-order": ["partners", "fail_pct", "latency_ms", "pace_ms"],
       "additionalProperties": false
     },
     "nodes": [
@@ -2428,15 +2500,87 @@ $$ LANGUAGE plpgsql;
 
 /* "empty": false is explicit: configure_flow keeps old values for omitted keys */
 /* --- showcase -------------------------------------------------------------
- * A nightly-ETL shaped flow that's easy to watch: every node and step runs
- * demo.work, which only sleeps (sleep_ms, randomized 0..2x unless jitter is
- * false): with sleep_ms 1500 a run takes 10-20 seconds and the graph fills
- * in step by step.  (Schema defaults only pre-fill the console's form; a run
- * started from SQL passes sleep_ms itself.)
- * Two extracts run in parallel and meet at a validation step; facts fan out
- * into 8 daily steps on a 32 slot target; marts and statistics run side by
- * side and rejoin at publish.  fail_pct makes units of work fail at random.
+ * A nightly-ETL shaped flow that's easy to watch: it only sleeps.  Each node
+ * and step takes about sleep_ms (randomized 0..2x unless jitter is false), so
+ * with the default 2500 a run takes about 40 seconds and the graph fills in
+ * step by step.
+ *
+ *   4 extracts -> validate -+-> load_dimensions ---------------+-> refresh_marts -+
+ *                           +-> load_facts (12 steps) ----------+-> analyze -------+
+ *                           +-> enrich_geo (10 yielded steps) -> score_risk -------+-> reconcile
+ *                           +-> fetch_fx_rates ..> fx_fallback -> convert_amounts -+
+ *                           +-> sync_crm -> crm_dashboard
+ *
+ *   reconcile -> publish -+..> notify -------------------------+-> close_period
+ *                         +-> archive (6 steps) -> verify_archive +
+ *
+ * Waiting: enrich_geo's steps and score_risk run on DEMO_ASYNC: their tasks
+ * return at once and then wait, holding no worker, until the simulated
+ * callback service finishes them about 2 x sleep_ms later.
+ *
+ * Failures (failures, default true; deterministic, so every run shows them):
+ *   - 2 of enrich_geo's 10 callbacks report failure; the node doesn't need
+ *     all its steps (all_steps_must_complete false), so it finishes anyway
+ *   - fetch_fx_rates fails; fx_fallback recovers (continue_on_failure: ..>)
+ *     and the path carries on
+ *   - sync_crm fails; crm_dashboard is cancelled with it (DOA), but nothing
+ *     else depends on them, so the rest of the run completes
+ * A failed node marks the run Failed, even when the tree recovered from it;
+ * {"failures": false} gives a clean run.  fail_pct adds random failures.
  */
+CREATE OR REPLACE PROCEDURE demo.sc_work(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.sleep_ms(
+    COALESCE(demo.arg_or_default(_args, 'sleep_ms'), 0),
+    COALESCE((demo.args(_args)->>'jitter')::BOOL, true));
+  CALL demo.maybe_fail(COALESCE(demo.arg_or_default(_args, 'fail_pct'), 0));
+END;
+$$ LANGUAGE plpgsql;
+
+/* a unit of work that fails when failures is on (the default) */
+CREATE OR REPLACE PROCEDURE demo.sc_flaky(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.sc_work(_args);
+  IF COALESCE(demo.arg_text_or_default(_args, 'failures')::BOOL, true)
+  THEN
+    RAISE EXCEPTION '%', CASE _args.node
+      WHEN 'demo.sc_fetch_fx_rates' THEN 'demo: FX rate service unavailable (simulated)'
+      WHEN 'demo.sc_sync_crm' THEN 'demo: CRM API rejected the batch (simulated)'
+      ELSE 'demo: simulated failure'
+    END;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+/* "send a request to a remote service": register a callback for this task
+ * and return; the task yields until demo.callback_pump() finishes it.  With
+ * failures on, steps 3 and 7 get a failure callback. */
+CREATE OR REPLACE PROCEDURE demo.sc_request(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _ms FLOAT8 := 2 * COALESCE(demo.arg_or_default(_args, 'sleep_ms'), 0);
+BEGIN
+  CALL demo.register_callback(
+    _args.task_id,
+    CASE WHEN COALESCE((demo.args(_args)->>'jitter')::BOOL, true)
+      THEN random() * 2 * _ms ELSE _ms END,
+    random() * 100 < COALESCE(demo.arg_or_default(_args, 'fail_pct'), 0)
+      OR COALESCE(demo.arg_text_or_default(_args, 'failures')::BOOL, true)
+         AND COALESCE((_args.step_arguments->>'i')::INT IN (3, 7), false),
+    'demo: geocoding service could not resolve the address (simulated)');
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.sc_plan_enrich(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.sc_work(_args);
+  CALL demo.push_n_steps(_args, 10);
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE PROCEDURE demo.configure_showcase() AS
 $cfg$
 BEGIN
@@ -2446,34 +2590,66 @@ BEGIN
       "type": "object",
       "description": "a nightly ETL shaped flow to watch in the console",
       "properties": {
-        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 1500,
-                     "description": "average time each node and step takes (ms)"},
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 2500,
+                     "description": "average time each node and step takes (ms); callbacks take twice as long"},
         "jitter": {"type": "boolean", "default": true, "description": "randomize it between 0 and 2x"},
+        "failures": {"type": "boolean", "default": true,
+                     "description": "simulate the built-in failures: 2 enrichment callbacks, the FX rate fetch (recovered by a fallback) and the CRM sync"},
         "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0,
-                     "description": "chance a unit of work fails (%)"}
+                     "description": "chance any other unit of work or callback fails (%)"}
       },
-      "x-order": ["sleep_ms", "jitter", "fail_pct"],
+      "x-order": ["sleep_ms", "jitter", "failures", "fail_pct"],
       "additionalProperties": false
     },
     "nodes": [
-      {"node": "demo.sc_extract_customers", "target": "SELF", "routine": "demo.work"},
-      {"node": "demo.sc_extract_orders", "target": "SELF", "routine": "demo.work"},
-      {"node": "demo.sc_validate", "target": "SELF", "routine": "demo.work",
-       "dependencies": [{"parent": "demo.sc_extract_customers"}, {"parent": "demo.sc_extract_orders"}]},
-      {"node": "demo.sc_load_dimensions", "target": "SELF", "routine": "demo.work",
+      {"node": "demo.sc_extract_customers", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.sc_extract_orders", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.sc_extract_products", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.sc_extract_inventory", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.sc_validate", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_extract_customers"}, {"parent": "demo.sc_extract_orders"},
+                        {"parent": "demo.sc_extract_products"}, {"parent": "demo.sc_extract_inventory"}]},
+      {"node": "demo.sc_load_dimensions", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_validate"}]},
-      {"node": "demo.sc_load_facts", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.work",
-       "steps": [{"day": 1}, {"day": 2}, {"day": 3}, {"day": 4},
-                 {"day": 5}, {"day": 6}, {"day": 7}, {"day": 8}],
+      {"node": "demo.sc_load_facts", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.sc_work",
+       "steps": [{"day": 1}, {"day": 2}, {"day": 3}, {"day": 4}, {"day": 5}, {"day": 6},
+                 {"day": 7}, {"day": 8}, {"day": 9}, {"day": 10}, {"day": 11}, {"day": 12}],
        "dependencies": [{"parent": "demo.sc_validate"}]},
-      {"node": "demo.sc_refresh_marts", "target": "SELF", "routine": "demo.work",
+      {"node": "demo.sc_enrich_geo", "target": "DEMO_ASYNC", "synchronous": true,
+       "node_routine": "demo.sc_plan_enrich", "step_routine": "demo.sc_request",
+       "all_steps_must_complete": false, "step_timeout": "5 minutes",
+       "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_fetch_fx_rates", "target": "SELF", "routine": "demo.sc_flaky",
+       "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_sync_crm", "target": "SELF", "routine": "demo.sc_flaky",
+       "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_refresh_marts", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_load_dimensions"}, {"parent": "demo.sc_load_facts"}]},
-      {"node": "demo.sc_analyze", "target": "SELF", "routine": "demo.work",
+      {"node": "demo.sc_analyze", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_load_facts"}]},
-      {"node": "demo.sc_publish", "target": "SELF", "routine": "demo.work",
-       "dependencies": [{"parent": "demo.sc_refresh_marts"}, {"parent": "demo.sc_analyze"}]},
-      {"node": "demo.sc_notify", "target": "SELF", "routine": "demo.work",
-       "dependencies": [{"parent": "demo.sc_publish", "continue_on_failure": true}]}
+      {"node": "demo.sc_score_risk", "target": "DEMO_ASYNC", "routine": "demo.sc_request",
+       "node_timeout": "5 minutes",
+       "dependencies": [{"parent": "demo.sc_enrich_geo"}]},
+      {"node": "demo.sc_fx_fallback", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_fetch_fx_rates", "continue_on_failure": true}]},
+      {"node": "demo.sc_convert_amounts", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_fx_fallback"}]},
+      {"node": "demo.sc_crm_dashboard", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_sync_crm"}]},
+      {"node": "demo.sc_reconcile", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_refresh_marts"}, {"parent": "demo.sc_analyze"},
+                        {"parent": "demo.sc_score_risk"}, {"parent": "demo.sc_convert_amounts"}]},
+      {"node": "demo.sc_publish", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_reconcile"}]},
+      {"node": "demo.sc_notify", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_publish", "continue_on_failure": true}]},
+      {"node": "demo.sc_archive", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.sc_work",
+       "steps": [{"month": 1}, {"month": 2}, {"month": 3}, {"month": 4}, {"month": 5}, {"month": 6}],
+       "dependencies": [{"parent": "demo.sc_publish"}]},
+      {"node": "demo.sc_verify_archive", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_archive"}]},
+      {"node": "demo.sc_close_period", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_verify_archive"}, {"parent": "demo.sc_notify"}]}
     ]
   }$j$);
 END;
@@ -2697,8 +2873,8 @@ DELETE FROM demo.catalog WHERE flow NOT LIKE 'demo.%';
 INSERT INTO demo.catalog(flow, category, description, example_arguments, failure_arguments)
 VALUES
   ('demo.showcase', 'basics',
-   'nightly ETL shaped flow to watch: parallel extracts, validation, 8 parallel daily fact steps, marts and statistics rejoining at publish',
-   '{"sleep_ms": 1500}', '{"sleep_ms": 1500, "fail_pct": 10}'),
+   'nightly ETL shaped flow to watch: 4 parallel extracts, 5 branches after validation (fact steps, callbacks that yield, a failure recovered by a fallback, a failure that ends its branch), reconcile, publish, archive, close',
+   '{"sleep_ms": 2500}', '{"sleep_ms": 2500, "fail_pct": 10}'),
   ('demo.pipeline', 'basics',
    'extract -> 6 parallel transform steps -> load -> report',
    '{}', '{"fail_part": 3}'),

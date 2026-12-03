@@ -58,7 +58,7 @@ function shortJson(v) {
 
 const STATUS_CLASS = {
   finished: 'good', ok: 'good', idle: 'good', true: 'good',
-  running: 'run', 'running steps': 'run', 'running async': 'run', yielded: 'run',
+  running: 'run', 'running steps': 'run', 'running async': 'wait', yielded: 'wait',
   ready: 'mute', pending: 'mute',
   paused: 'warn', cancelled: 'warn', canceled: 'warn', deferred: 'warn',
   failed: 'bad', timed_out: 'bad', doa: 'bad', false: 'bad',
@@ -347,19 +347,60 @@ function viz() {
 }
 
 const NODE_FILL = {
-  Pending: '#eceef1', Running: '#cfe3fb', 'Running Steps': '#cfe3fb', 'Running Async': '#cfe3fb',
+  Pending: '#eceef1', Running: '#cfe3fb', 'Running Steps': '#cfe3fb', 'Running Async': '#e6dcfa',
   Finished: '#cdeed3', Failed: '#f9cfcf', Cancelled: '#f6e3b8', Unknown: '#eceef1', config: '#e8eefc',
 };
 const NODE_BORDER = {
-  Pending: '#8a9099', Running: '#1b64be', 'Running Steps': '#1b64be', 'Running Async': '#1b64be',
+  Pending: '#8a9099', Running: '#1b64be', 'Running Steps': '#1b64be', 'Running Async': '#6f42c1',
   Finished: '#0a8a1f', Failed: '#c62f30', Cancelled: '#9a6400', Unknown: '#8a9099', config: '#2370cd',
 };
 
 function dq(s) { return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'; }
 function hl(s) { return esc(s); }
 
-/* nodes: [{node, target, status?, lines: []}], edges: [{parent, child, continue_on_failure}] */
-function buildDot(nodes, edges, { rankdir = 'TB', selected } = {}) {
+/* edge colours on a run: by the parent's outcome, faint while it's not done */
+const EDGE_DONE = { Finished: '#0a8a1f', Failed: '#c62f30', Cancelled: '#9a6400' };
+const EDGE_WAITING = '#c5c9cf';
+
+/* step progress bar segments, in drawing order */
+const STEP_BAR = [
+  ['finished', '#0a8a1f'], ['failed', '#c62f30'], ['running', '#1b64be'], ['yielded', '#6f42c1'],
+  ['pending', '#c5c9cf'],
+];
+const STEP_BAR_WIDTH = 120;   /* pt */
+
+/* A node's step progress as a bar of fixed-width cells, one per non-empty
+ * state, sized by largest remainder so the widths always sum to the bar.
+ * progress: {finished, failed, running, pending}
+ */
+function stepBar(progress) {
+  const segs = STEP_BAR.map(([k, color]) => ({ color, n: Math.max(0, Number(progress[k]) || 0) }))
+    .filter(x => x.n > 0);
+  const total = segs.reduce((a, x) => a + x.n, 0);
+  if (!total) return '';
+  segs.forEach(x => { x.exact = x.n / total * STEP_BAR_WIDTH; x.w = Math.max(1, Math.floor(x.exact)); });
+  let spare = STEP_BAR_WIDTH - segs.reduce((a, x) => a + x.w, 0);
+  for (const x of [...segs].sort((a, b) => (b.exact - b.w) - (a.exact - a.w))) {
+    if (spare <= 0) break;
+    x.w++; spare--;
+  }
+  /* the 1pt minimum can overshoot: take it back from the widest */
+  while (spare < 0) { segs.reduce((a, x) => x.w > a.w ? x : a).w--; spare++; }
+  const cells = segs.map(x => `<TD WIDTH="${x.w}" HEIGHT="5" FIXEDSIZE="TRUE" BGCOLOR="${x.color}"></TD>`).join('');
+  /* the table is fixed too: in a node wider than the bar, graphviz would
+   * otherwise stretch it and spread the extra width as gaps between cells */
+  return `<TR><TD><TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0" WIDTH="${STEP_BAR_WIDTH}" HEIGHT="5" FIXEDSIZE="TRUE"><TR>${cells}</TR></TABLE></TD></TR>`;
+}
+
+/* ids of the start and end nodes: no flow node can have these names */
+const START_ID = '<start>', END_ID = '<end>';
+const isTerminal = id => id === START_ID || id === END_ID;
+
+/* nodes: [{node, target, status?, lines: [], progress?}]
+ * edges: [{parent, child, continue_on_failure}]
+ * start: label lines for the start node (the flow, the run)
+ */
+function buildDot(nodes, edges, { rankdir = 'TB', selected, start = [] } = {}) {
   if (rankdir !== 'LR') rankdir = 'TB';
   const out = [
     'digraph flow {',
@@ -373,13 +414,59 @@ function buildDot(nodes, edges, { rankdir = 'TB', selected } = {}) {
     const border = NODE_BORDER[st] || NODE_BORDER.Unknown;
     const pen = n.node === selected ? 3 : 1;
     const rows = (n.lines || []).filter(Boolean)
-      .map(l => `<TR><TD ALIGN="LEFT"><FONT POINT-SIZE="9" COLOR="#3c4148">${hl(l)}</FONT></TD></TR>`).join('');
-    out.push(`  ${dq(n.node)} [tooltip=${dq(n.node + (n.status ? ' - ' + n.status : ''))} label=<<TABLE BORDER="${pen}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="5" COLOR="${border}" BGCOLOR="${fill}" STYLE="ROUNDED">`
-      + `<TR><TD ALIGN="LEFT"><B><FONT COLOR="#191919">${hl(n.node)}</FONT></B></TD></TR>${rows}</TABLE>>];`);
+      .map(l => `<TR><TD><FONT POINT-SIZE="9" COLOR="#3c4148">${hl(l)}</FONT></TD></TR>`).join('');
+    const bar = n.progress ? stepBar(n.progress) : '';
+    /* a yielded node is waiting for an external finish (a callback),
+     * holding no worker: dashed */
+    const style = st === 'Running Async' ? 'ROUNDED,DASHED' : 'ROUNDED';
+    const tip = n.node + (n.status ? ' - ' + (st === 'Running Async' ? 'waiting for a callback (yielded)' : n.status) : '');
+    out.push(`  ${dq(n.node)} [tooltip=${dq(tip)} label=<<TABLE BORDER="${pen}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="5" COLOR="${border}" BGCOLOR="${fill}" STYLE="${style}">`
+      + `<TR><TD><B><FONT COLOR="#191919">${hl(n.node)}</FONT></B></TD></TR>${bar}${rows}</TABLE>>];`);
   }
+  /* on a run, an edge shows how far the run got: coloured by its parent's
+   * outcome once the parent is done, faint while the parent is still pending
+   * or running.  A flow definition (no status) keeps the plain edges. */
+  const statusOf = new Map(nodes.map(n => [n.node, n.status]));
+  const edgeAttrs = (parent, { dashed = false, tip = '' } = {}) => {
+    const a = [];
+    const st = statusOf.get(parent);
+    if (st) {
+      const done = EDGE_DONE[st];
+      a.push(done ? `color="${done}" penwidth=1.6` : `color="${EDGE_WAITING}"`);
+      tip = [tip, done ? `${parent} ${st.toLowerCase()}` : `waiting for ${parent}`].filter(Boolean).join('; ');
+    }
+    if (dashed) a.push('style=dashed');
+    if (tip) a.push(`tooltip=${dq(tip)}`);
+    return a.length ? ` [${a.join(' ')}]` : '';
+  };
   for (const e of edges) {
-    const attrs = e.continue_on_failure ? ' [style=dashed tooltip="continues on failure"]' : '';
-    out.push(`  ${dq(e.parent)} -> ${dq(e.child)}${attrs};`);
+    out.push(`  ${dq(e.parent)} -> ${dq(e.child)}${edgeAttrs(e.parent, {
+      dashed: e.continue_on_failure, tip: e.continue_on_failure ? 'continues on failure' : '' })};`);
+  }
+  if (nodes.length) {
+    /* start feeds every node without a parent; every node without a child
+     * feeds end */
+    const names = new Set(nodes.map(n => n.node));
+    const hasParent = new Set(), hasChild = new Set();
+    for (const e of edges) {
+      if (names.has(e.parent) && names.has(e.child)) { hasParent.add(e.child); hasChild.add(e.parent); }
+    }
+    /* markers, not routines: white ovals, whatever the run's state */
+    const marker = (id, lines, rank) => {
+      const [first, ...rest] = lines;
+      const sub = rest.filter(Boolean).map(l => `<BR/><FONT POINT-SIZE="9" COLOR="#3c4148">${hl(l)}</FONT>`).join('');
+      out.push(`  ${dq(id)} [shape=ellipse style=filled fillcolor="#ffffff" color="#8a9099" penwidth=1 margin="0.12,0.04"`
+        + ` tooltip=${dq(lines.filter(Boolean).join(' '))} label=<<B><FONT COLOR="#191919">${hl(first)}</FONT></B>${sub}>];`);
+      out.push(`  { rank=${rank}; ${dq(id)}; }`);
+    };
+    marker(START_ID, ['start', ...start], 'min');
+    marker(END_ID, ['end'], 'max');
+    const term = '[color="#b5bac2" arrowsize=0.6]';
+    const termAttrs = n => statusOf.get(n) ? edgeAttrs(n).replace(/^ \[/, ' [arrowsize=0.6 ') : ` ${term}`;
+    for (const n of nodes) {
+      if (!hasParent.has(n.node)) out.push(`  ${dq(START_ID)} -> ${dq(n.node)} ${term};`);
+      if (!hasChild.has(n.node)) out.push(`  ${dq(n.node)} -> ${dq(END_ID)}${termAttrs(n.node)};`);
+    }
   }
   out.push('}');
   return out.join('\n');
@@ -549,12 +636,12 @@ function applyView(container) {
 /* Pick the orientation that shows the graph largest in the panel (top-down
  * wins ties, within 5%).
  */
-async function pickRankdir(container, nodes, edges) {
+async function pickRankdir(container, nodes, edges, opts = {}) {
   if (!container.clientWidth || !container.clientHeight) return 'TB';
   const v = await viz();
   let best = 'TB', bestK = -1;
   for (const dir of ['TB', 'LR']) {
-    const { w, h } = svgNaturalSize(v.renderSVGElement(buildDot(nodes, edges, { rankdir: dir })));
+    const { w, h } = svgNaturalSize(v.renderSVGElement(buildDot(nodes, edges, { ...opts, rankdir: dir })));
     const k = fitScale(container, w, h);
     if (k > bestK * 1.05) { best = dir; bestK = k; }
   }
@@ -581,7 +668,7 @@ async function renderGraph(container, dot, onNodeClick, { resetView = false } = 
     if (onNodeClick) {
       $$('g.node', svg).forEach(g => {
         const title = $('title', g);
-        if (!title) return;
+        if (!title || isTerminal(title.textContent)) return;
         g.addEventListener('click', () => onNodeClick(title.textContent));
       });
     }
@@ -592,10 +679,11 @@ async function renderGraph(container, dot, onNodeClick, { resetView = false } = 
 
 function graphLegend(run = true) {
   const items = run
-    ? ['Pending', 'Running', 'Finished', 'Failed', 'Cancelled']
+    ? ['Pending', 'Running', 'Running Async', 'Finished', 'Failed', 'Cancelled']
     : [];
+  const label = { 'Running Async': 'Waiting (yielded)' };
   return `<div class="legend">${items.map(s =>
-    `<span><i style="background:${NODE_FILL[s]};border-color:${NODE_BORDER[s]}"></i>${s}</span>`).join('')}
+    `<span><i style="background:${NODE_FILL[s]};border-color:${NODE_BORDER[s]}${s === 'Running Async' ? ';border-style:dashed' : ''}"></i>${label[s] || s}</span>`).join('')}
     <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5"></line></svg>stop on failure</span>
     <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5" stroke-dasharray="4 3"></line></svg>continue on failure</span></div>`;
 }
@@ -1142,6 +1230,7 @@ async function pageRun(id) {
   const drawGraph = async (force = false, resetView = false) => {
     if (!graphData) return;
     const { gnodes, deps } = graphData;
+    const ends = { start: [`${run.flow} #${run.flow_id}`] };
     const container = $('#graph');
     panZoom(container); /* sets up the viewport so the layout can be sized to it */
     /* in auto layout, keep the current direction once the user has panned or
@@ -1149,9 +1238,9 @@ async function pageRun(id) {
      */
     const keep = view.rankdir === 'auto' && container._pz.user && view.autoDir;
     const dir = view.rankdir === 'auto'
-      ? (keep ? view.autoDir : (view.autoDir = await pickRankdir(container, gnodes, deps)))
+      ? (keep ? view.autoDir : (view.autoDir = await pickRankdir(container, gnodes, deps, ends)))
       : view.rankdir;
-    const dot = buildDot(gnodes, deps, { rankdir: dir, selected: view.selected });
+    const dot = buildDot(gnodes, deps, { ...ends, rankdir: dir, selected: view.selected });
     if (force || dot !== lastGraphKey) {
       lastGraphKey = dot;
       await renderGraph(container, dot, selectNode, { resetView });
@@ -1268,8 +1357,15 @@ async function pageRun(id) {
 
       const gnodes = nodes.map(n => ({
         node: n.node, status: n.status,
+        /* steps_yielded (absent on older libraries) is the part of steps_running waiting
+         * for a callback */
+        progress: n.steps > 0 ? {
+          finished: n.steps_finished, failed: n.steps_failed,
+          running: n.steps_running - (n.steps_yielded || 0), yielded: n.steps_yielded || 0,
+          pending: n.steps - n.steps_finished - n.steps_failed - n.steps_running,
+        } : null,
         lines: [n.target,
-          n.steps > 0 ? `steps: ${n.steps_finished}/${n.steps} done${n.steps_failed ? `, ${n.steps_failed} failed` : ''}${n.steps_running ? `, ${n.steps_running} running` : ''}` : null,
+          n.steps > 0 ? `steps: ${n.steps_finished}/${n.steps} done${n.steps_failed ? `, ${n.steps_failed} failed` : ''}${n.steps_running - (n.steps_yielded || 0) ? `, ${n.steps_running - (n.steps_yielded || 0)} running` : ''}${n.steps_yielded ? `, ${n.steps_yielded} waiting` : ''}` : null,
           n.run_time || null],
       }));
       graphData = { gnodes, deps };
@@ -1557,7 +1653,7 @@ async function pageFlow(name) {
   let rankdir = localStorage.getItem('pgflow.rankdir') === 'LR' ? 'LR' : 'TB';
   let selected = null;
   const g = configGraphData(cfg);
-  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(g.nodes, g.edges, { rankdir, selected }), n => { selected = n; draw(); highlight(); }, { resetView });
+  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(g.nodes, g.edges, { rankdir, selected, start: [name] }), n => { selected = n; draw(); highlight(); }, { resetView });
   $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
   draw();
 

@@ -13,6 +13,8 @@
   --warn-bg: #fff3d6;
   --run: #1b64be;
   --run-bg: #e2eefc;
+  --wait: #6f42c1;
+  --wait-bg: #efe8fb;
   --bad: #c62f30;
   --bad-bg: #fde6e6;
   --mute: #6b717a;
@@ -47,6 +49,8 @@
     --warn-bg: #352a10;
     --run: #6aabf1;
     --run-bg: #14273f;
+    --wait: #b794f4;
+    --wait-bg: #2a1f40;
     --bad: #f07070;
     --bad-bg: #3a1717;
     --mute: #a0a5ad;
@@ -147,6 +151,7 @@ table.data td.trunc > * { white-space: nowrap; }
 .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .badge.good { background: var(--good-bg); color: var(--good); }
 .badge.run { background: var(--run-bg); color: var(--run); }
+.badge.wait { background: var(--wait-bg); color: var(--wait); }
 .badge.warn { background: var(--warn-bg); color: var(--warn); }
 .badge.bad { background: var(--bad-bg); color: var(--bad); }
 .badge.run::before { animation: pulse 1.4s ease-in-out infinite; }

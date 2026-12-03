@@ -158,18 +158,24 @@ failure-inducing arguments. (`demo.stress_subflow_child` and
 **Basics and orchestration patterns** (real SQL on the synthetic warehouse in
 `demo_wh`):
 
+The orchestration flows that would otherwise finish in a second or two take a
+`pace_ms` argument: each node waits about that long (steps half as long, since
+they run in parallel), so a run takes 15-30 seconds and can be watched in the
+console. Its default is sized per flow; `{"pace_ms": 0}` runs at full speed.
+The stress flows aren't paced.
+
 | Flow | What it shows | Arguments (defaults) |
 |---|---|---|
-| `demo.showcase` | a nightly-ETL shaped flow that's easy to watch (it only sleeps): two parallel extracts meet at validation, 8 parallel daily fact steps, marts and statistics rejoin at publish; the GIF at the top of this README | `sleep_ms` 1500, `jitter` true, `fail_pct` 0 |
+| `demo.showcase` | a nightly-ETL shaped flow that's easy to watch (it only sleeps, about 45s by default): 4 parallel extracts meet at validation, then 12 parallel daily fact steps, remote enrichment and scoring that wait for callbacks (yielded steps and a yielded node), a failure recovered by a fallback (`continue_on_failure`) and a failure that ends its branch; reconcile, publish, archive and close follow; the GIF at the top of this README | `sleep_ms` 2500, `jitter` true, `failures` true, `fail_pct` 0 |
 | `demo.pipeline` | the original small example: extract → 6 parallel transform steps → load → report | `fail_part` |
-| `demo.etl_nightly` | generate source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows`, `step_sleep_ms` 0 |
-| `demo.matview_refresh` | dependent materialized views refreshed in order, independent ones in parallel, then a snapshot | `sleep_ms` 0 |
-| `demo.partition_maintenance` | create daily partitions ahead, ingest, drop past retention, analyze | `days_ahead` 7, `retain_days` 14, `history_days` 21, `rows` 5000 |
-| `demo.backfill_chunked` | backfill a new column in key-range chunks, verify, enforce NOT NULL | `rows` 200000, `chunk` 10000, `sleep_ms` 0 |
+| `demo.etl_nightly` | generate source → extract → data-quality gate → dims → per-day fact load → marts / analyze → publish | `orders` 20000, `days` 14, `inject_bad_rows`, `step_sleep_ms` 0, `pace_ms` 2500 |
+| `demo.matview_refresh` | dependent materialized views refreshed in order, independent ones in parallel, then a snapshot | `sleep_ms` 0, `pace_ms` 5000 |
+| `demo.partition_maintenance` | create daily partitions ahead, ingest, drop past retention, analyze | `days_ahead` 7, `retain_days` 14, `history_days` 21, `rows` 5000, `pace_ms` 3000 |
+| `demo.backfill_chunked` | backfill a new column in key-range chunks, verify, enforce NOT NULL | `rows` 200000, `chunk` 10000, `sleep_ms` 0, `pace_ms` 4000 |
 | `demo.tenant_fanout` | one child flow per tenant (extract → transform → load), then a summary | `tenants` 12, `fail_tenant`, `sleep_ms` 300 |
 | `demo.wait_for_upstream` | a sensor that defers (not blocks) until another system's export is ready | `export_delay_s` 8, `poll_s` 2, `max_attempts` 15, `never_export` |
 | `demo.timeout_and_cleanup` | a job exceeds its timeout; a `continue_on_failure` cleanup still runs, publish is skipped | `job_s` 30 |
-| `demo.best_effort_fanout` | partial success with `all_steps_must_complete: false`, then a report of what to retry | `partners` 40, `fail_pct` 15, `latency_ms` 150 |
+| `demo.best_effort_fanout` | partial success with `all_steps_must_complete: false`, then a report of what to retry | `partners` 40, `fail_pct` 15, `latency_ms` 150, `pace_ms` 6000 |
 
 **Stress tests, async** (the four ways async runs tasks; see the pgasync
 README's "Four ways to run a task"):

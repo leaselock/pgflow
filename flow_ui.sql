@@ -33,7 +33,10 @@ CREATE OR REPLACE VIEW flow.v_flow_node_status AS
       ELSE async.interval_pretty(coalesce(t.processed, now()) - t.consumed) 
     END AS run_time,
     greatest(t.consumed, t.processed, t.yielded) AS changed,
-    t.consumed IS NOT NULL AND t.processed IS NULL AS in_progress    
+    t.consumed IS NOT NULL AND t.processed IS NULL AS in_progress,
+    /* the part of steps_running that has yielded: waiting for an external
+     * finish (a callback), holding no worker */
+    COUNT(*) FILTER (WHERE s.waiting) AS steps_yielded
   FROM flow.flow f
   JOIN flow.flow_node n USING(flow)
   JOIN flow.node n2 USING(node)
@@ -54,7 +57,8 @@ CREATE OR REPLACE VIEW flow.v_flow_node_status AS
         WHEN t.finish_status = 'FINISHED' THEN 'Finished'
         WHEN t.processed IS NOT NULL THEN 'Failed'
         ELSE 'Unknown'
-      END AS status
+      END AS status,
+      t.yielded IS NOT NULL AND t.processed IS NULL AS waiting
     FROM flow.v_flow_task t 
     WHERE NOT flow.is_node(t.step_arguments)
   ) s ON 
