@@ -1141,7 +1141,7 @@ function workerPanel(slots, pools) {
     + `<span class="n">${running} / ${slots.length}</span></div>`
     + (targetRows ? `<div class="wk-sep"></div>${targetRows}` : '')
     + poolLine
-    + '<div class="legend"><span><i class="wk-r"></i>running</span><span><i class="wk-i"></i>idle, connected</span>'
+    + '<div class="legend wk-legend"><span><i class="wk-r"></i>running</span><span><i class="wk-i"></i>idle, connected</span>'
     + '<span><i class="wk-f"></i>free</span></div>';
 }
 

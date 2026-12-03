@@ -265,6 +265,9 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top
 .wk-pools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
 .wk-pools .pill { border-radius: 6px; padding: 2px 8px; font-weight: 600; background: var(--mute-bg); color: var(--text-2); }
 .wk-pools .pill.warn { background: var(--warn-bg); color: var(--warn); }
+/* the legend sits at the panel's bottom, however many rows are above it */
+#workers { display: flex; flex-direction: column; }
+#workers .wk-legend { margin-top: auto; padding-top: 8px; }
 .legend i.wk-r { background: var(--run); border-color: var(--run); }
 .legend i.wk-i { background: color-mix(in srgb, var(--run) 32%, var(--surface)); }
 .legend i.wk-f { background: var(--mute-bg); }
