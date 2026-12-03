@@ -281,7 +281,22 @@ BEGIN
     RETURN new;
   END IF;
 
-  new.succeeded := flow.flow_succeeded(new.flow_id);
+  /* runs inside the orchestrator's transaction (marking the run processed):
+   * an error here would leave the run open and come back every cycle.  If
+   * success can't be determined, log it and leave succeeded NULL: a node
+   * parent then fails, since an unknown outcome is not a success.
+   */
+  BEGIN
+    new.succeeded := flow.flow_succeeded(new.flow_id);
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM async.log(
+      'WARNING',
+      format(
+        'Unable to determine whether flow %s succeeded: %s',
+        new.flow_id,
+        SQLERRM));
+    new.succeeded := NULL;
+  END;
 
   SELECT INTO s * FROM flow.v_flow_status_internal WHERE flow_id = new.flow_id;
 
@@ -296,14 +311,21 @@ BEGIN
    */
   PERFORM async.finish(
     array[new.parent_task_id],
-    CASE WHEN t.is_node AND NOT new.succeeded
+    CASE WHEN t.is_node AND NOT COALESCE(new.succeeded, false)
       THEN 'FAILED'
       ELSE 'FINISHED'
     END::async.finish_status_t,
-    CASE WHEN t.is_node AND NOT new.succeeded
-      THEN format('via finishing of flow %s: it did not succeed%s',
-        new.flow_id,
-        COALESCE(' (' || s.first_error || ')', ''))
+    CASE
+      WHEN t.is_node AND new.succeeded IS NULL
+        THEN format(
+          'via finishing of flow %s: unable to determine whether it '
+          'succeeded',
+          new.flow_id)
+      WHEN t.is_node AND NOT new.succeeded
+        THEN format(
+          'via finishing of flow %s: it did not succeed%s',
+          new.flow_id,
+          COALESCE(' (' || s.first_error || ')', ''))
       ELSE format('via finishing of flow %s', new.flow_id)
     END)
   FROM flow.v_flow_task t
@@ -338,11 +360,25 @@ CREATE OR REPLACE TRIGGER on_flow_update
 CREATE OR REPLACE FUNCTION flow.cancel_child_flows() RETURNS TRIGGER AS
 $$
 BEGIN
-  PERFORM flow.cancel(f.flow_id)
-  FROM flow.flow f
-  WHERE
-    f.parent_task_id = new.task_id
-    AND f.processed IS NULL;
+  /* runs inside the orchestrator's transaction: an error here would undo
+   * the task's completion, and come back every cycle.  Not being able to
+   * cancel a child run is not worth that: the child run finishes on its own
+   * (finishing its parent task is then a no-op), so log it and carry on.
+   */
+  BEGIN
+    PERFORM flow.cancel(f.flow_id)
+    FROM flow.flow f
+    WHERE
+      f.parent_task_id = new.task_id
+      AND f.processed IS NULL;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM async.log(
+      'WARNING',
+      format(
+        'Unable to cancel the child flows of task %s: %s',
+        new.task_id,
+        SQLERRM));
+  END;
 
   RETURN new;
 END;
@@ -1200,18 +1236,25 @@ BEGIN
       OR r.empty OR r.synchronous
       OR EXISTS (SELECT 1 FROM flow.step s WHERE s.node = r.node)
     THEN
-      RAISE EXCEPTION
-        'node % runs flow % (node_to_flow): it can not also have a routine, '
-        'steps, steps_to_flow, empty or synchronous',
-        r.node, r.node_to_flow;
+      PERFORM async.log(
+        'ERROR',
+        format(
+          'node %s runs flow %s (node_to_flow): it can not also have a '
+          'routine, steps, steps_to_flow, empty or synchronous',
+          r.node,
+          r.node_to_flow));
     END IF;
 
     IF r.target_found AND NOT COALESCE(r.asynchronous_finish, false)
     THEN
-      RAISE EXCEPTION
-        'node % runs flow % (node_to_flow): its target % must finish '
-        'asynchronously (async.target.asynchronous_finish)',
-        r.node, r.node_to_flow, r.target;
+      PERFORM async.log(
+        'ERROR',
+        format(
+          'node %s runs flow %s (node_to_flow): its target %s must finish '
+          'asynchronously (async.target.asynchronous_finish)',
+          r.node,
+          r.node_to_flow,
+          r.target));
     END IF;
   END LOOP;
 
@@ -1242,9 +1285,12 @@ BEGIN
 
   IF _cycle IS NOT NULL
   THEN
-    RAISE EXCEPTION 'flows can not run themselves: %',
-      array_to_string(_cycle, ' -> ')
-    USING HINT = 'via node_to_flow or steps_to_flow';
+    PERFORM async.log(
+      'ERROR',
+      format(
+        'flows can not run themselves (via node_to_flow or steps_to_flow): '
+        '%s',
+        array_to_string(_cycle, ' -> ')));
   END IF;
 END;
 $$ LANGUAGE PLPGSQL;

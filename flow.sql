@@ -602,7 +602,10 @@ BEGIN
 
   IF _child IS NULL
   THEN
-    RAISE EXCEPTION 'node % is not configured with node_to_flow', _node;
+    /* the configuration changed while the task waited: fail the task */
+    PERFORM async.log(
+      'ERROR',
+      format('node %s is not configured with node_to_flow', _node));
   END IF;
 
   flow_id := flow.create_child_flow(_child, _arguments, _flow_id, _task_id);
