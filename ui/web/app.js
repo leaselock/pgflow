@@ -115,12 +115,17 @@ async function request(method, path, { params, body, headers = {}, count, base: 
   if (settings.token && !noAuth) h.Authorization = `Bearer ${settings.token}`;
   if (body !== undefined) h['Content-Type'] = 'application/json';
   if (count) h.Prefer = `count=${count}`;
+  const page = state.page;
   const t0 = performance.now();
   const res = await fetch(base + path + qs, {
     method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   meterRequest(res, performance.now() - t0);
   const text = await res.text();
+  /* a read for a page that has since been left: never settle, so the old
+     page's code stops here instead of rendering into (or reporting errors
+     about) elements that are gone; actions (POST) always finish */
+  if (method === 'GET' && page !== state.page) return new Promise(() => {});
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch { data = text; } }
   if (!res.ok) {
@@ -202,6 +207,8 @@ const api = {
 
 const state = {
   who: null,
+  /* bumped on each route(): which page a read was made for */
+  page: 0,
   timers: [],
   autoRefresh: localStorage.getItem('pgflow.autorefresh') !== 'off',
 };
@@ -215,6 +222,8 @@ const can = {
 function clearTimers() {
   state.timers.forEach(stop => stop());
   state.timers = [];
+  /* a refresh stopped mid-request (above) never ends: drop its meter */
+  meters.clear();
   (state.cleanup || []).forEach(fn => fn());
   state.cleanup = [];
 }
@@ -3202,6 +3211,7 @@ const routes = [
 ];
 
 async function route() {
+  const page = ++state.page;
   clearTimers();
   app().oninput = null;
   app().classList.remove('fit');
@@ -3214,7 +3224,7 @@ async function route() {
     if (m) {
       $$('nav.side a').forEach(a => a.classList.toggle('active', a.dataset.nav === nav));
       app().innerHTML = '<div class="muted">Loading...</div>';
-      try { await fn(m); } catch (e) { app().innerHTML = errorBox(e); }
+      try { await fn(m); } catch (e) { if (page === state.page) app().innerHTML = errorBox(e); }
       return;
     }
   }
