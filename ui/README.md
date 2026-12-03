@@ -23,7 +23,7 @@ browser ──> nginx (web/ + /api proxy) ──> PostgREST ──> pgflow_api �
 
 | Area | View | Operator | Admin |
 |---|---|---|---|
-| Dashboard | orchestrator status, task/flow counters, 60‑minute throughput, busy workers, recent runs, the oldest snapshot in the database (shown after 10 seconds, flagged after a minute: while it's held, vacuum can't clean up after the orchestrator) | pause / resume orchestrator | start / stop orchestrator |
+| Dashboard | orchestrator status, task/flow counters, 60‑minute throughput, worker slots by state (overall and for the busiest targets, and how many concurrency pools are at their limit while tasks wait), recent runs, the oldest snapshot in the database (shown after 10 seconds, flagged after a minute: while it's held, vacuum can't clean up after the orchestrator) | pause / resume orchestrator | start / stop orchestrator |
 | Flow runs | filterable list, run detail with a live DAG (status‑colored; flow nodes can be expanded in place, child runs included), node and step tables, errors, child flows, library graphviz source | run a flow (arguments, priority, node subset), cancel, re‑run, restart from a node, set flow/step priority | |
 | Flows | configured flows, dependency graph (flow nodes can be expanded in place), node settings, recent runs | run | create / edit flow configuration (JSON with live graph preview, validation and cycle check) |
 | Tasks | filter by state, failed, target, flow, query text, source; async's internal plumbing tasks (`async.self`) hidden unless "show internal" is ticked; task detail | finish / fail / cancel tasks (bulk), restart standalone tasks | push ad‑hoc tasks |
@@ -683,7 +683,7 @@ works too, with a browser warning.
 ## API reference (PostgREST endpoints)
 
 Views (GET, with the usual PostgREST filtering): `whoami`, `server_info`,
-`control`, `dashboard`, `task_throughput`, `targets`, `concurrency_pools`,
+`control`, `dashboard`, `task_throughput`, `targets`, `concurrency_pools`, `pool_summary`,
 `workers`, `tasks`, `server_log`, `flow_runs`, `flow_run_nodes`,
 `flow_run_dependencies`, `flow_run_tasks`, `flow_configs`, `flow_config_nodes`,
 `flow_config_dependencies`.

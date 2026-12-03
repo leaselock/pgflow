@@ -601,6 +601,55 @@ CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
   FROM async.concurrency_pool cp
   LEFT JOIN async.concurrency_pool_tracker cpt USING (concurrency_pool);
 
+/* The dashboard's pool line, in one row: how many pools have work, and how
+ * many are at their limit while tasks wait for them (and how many wait).
+ * Reads the tracker: it holds every pool with work, including pools made on
+ * the fly (concurrency_group_routine: a pool per customer, say), which
+ * async.concurrency_pool doesn't list.  A pool's waiting tasks are counted
+ * only for pools at their limit, up to 10000 each (tasks_held_capped: some
+ * pool has more), from the index async uses to fetch them.
+ */
+CREATE OR REPLACE VIEW pgflow_api.pool_summary AS
+  WITH p AS
+  (
+    SELECT
+      pt.concurrency_pool,
+      pt.workers,
+      pt.max_workers,
+      EXISTS (
+        SELECT 1
+        FROM async.task_running r
+        WHERE
+          async.task_execution_state(r) = 'READY'
+          AND COALESCE(r.source, '') != 'async.finish'
+          AND r.concurrency_pool = pt.concurrency_pool
+      ) AS waiting
+    FROM async.concurrency_pool_tracker pt
+  )
+  SELECT
+    count(*) FILTER (WHERE p.workers > 0 OR p.waiting) AS pools_active,
+    count(*) FILTER (WHERE p.waiting AND p.workers >= p.max_workers)
+      AS pools_at_limit,
+    /* least() ignores NULLs: h.n is NULL for pools not at their limit */
+    COALESCE(sum(least(h.n, 10000)) FILTER (WHERE h.n IS NOT NULL), 0)
+      AS tasks_held,
+    COALESCE(bool_or(h.n > 10000), false) AS tasks_held_capped
+  FROM p
+  LEFT JOIN LATERAL
+  (
+    SELECT count(*) AS n
+    FROM
+    (
+      SELECT 1
+      FROM async.task_running r
+      WHERE
+        async.task_execution_state(r) = 'READY'
+        AND COALESCE(r.source, '') != 'async.finish'
+        AND r.concurrency_pool = p.concurrency_pool
+      LIMIT 10001
+    ) x
+  ) h ON p.waiting AND p.workers >= p.max_workers;
+
 CREATE OR REPLACE VIEW pgflow_api.workers AS
   SELECT
     slot,

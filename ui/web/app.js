@@ -1031,7 +1031,7 @@ async function pageDashboard() {
       <div id="orch" class="card fill dash-orch"></div>
       <div id="tiles" class="tiles dash-tiles"></div>
       <div class="card fill"><h2>Task throughput (last hour, per minute)</h2><div id="chart" class="scroll chart-box"></div></div>
-      <div class="card fill"><h2>Active workers<span class="grow"></span><a href="#/targets">all</a></h2><div id="workers" class="scroll nowrap"></div></div>
+      <div class="card fill"><h2>Workers<span class="grow"></span><a href="#/targets">targets and pools</a></h2><div id="workers" class="scroll"></div></div>
       <div class="card fill dash-recent"><h2>Recent flow runs<span class="grow"></span><a href="#/runs">all runs</a></h2><div id="recent" class="scroll nowrap"></div></div>
     </div>`;
   bindRefreshToggle();
@@ -1047,11 +1047,12 @@ async function pageDashboard() {
 
   const load = async () => {
     try {
-      const [srv, dash, thr, workers, recent] = await Promise.all([
+      const [srv, dash, thr, workers, pools, recent] = await Promise.all([
         api.get('server_info'),
         api.get('dashboard'),
         api.get('task_throughput'),
-        api.get('workers', { task_id: 'not.is.null', order: 'running_since.asc', limit: fitRows($('#workers'), 15) }),
+        api.get('workers', { select: 'target,task_id' }),
+        api.get('pool_summary'),
         api.get('flow_runs', { order: 'flow_id.desc', limit: fitRows($('#recent'), 10) }),
       ]);
       renderOrchestrator($('#orch'), srv[0], load);
@@ -1065,13 +1066,7 @@ async function pageDashboard() {
       $('#tiles').innerHTML = tiles.map(([l, v, bad]) =>
         `<div class="tile"><div class="label">${esc(l)}</div><div class="value ${bad ? 'bad' : ''}">${esc(v)}</div></div>`).join('');
       throughputChart($('#chart'), thr);
-      $('#workers').innerHTML = table(workers, [
-        { key: 'slot', label: 'Slot', cls: 'num' },
-        { key: 'target', label: 'Target' },
-        { label: 'Task', render: r => `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` },
-        { key: 'running_for_pretty', label: 'Running for' },
-        { label: 'Query', cls: 'trunc mono', render: r => `<span title="${esc(r.query)}">${esc(r.query)}</span>` },
-      ], { empty: 'No tasks are running.' });
+      $('#workers').innerHTML = workerPanel(workers, pools[0]);
       $('#recent').innerHTML = runsTable(recent);
       bindRows($('#recent'), recent, r => { location.hash = `#/runs/${r.flow_id}`; });
       /* first render: measure the real row height and refit once */
@@ -1087,6 +1082,67 @@ async function pageDashboard() {
   await load();
   every(2000, load);
   onResize(load);
+}
+
+/* The dashboard's worker panel: slots by state (running a task; idle with
+ * a connection kept open to a target; free), overall and for the busiest
+ * targets, and one line for the concurrency pools, as there can be dozens
+ * (a pool per customer).  The detail is on Targets and pools.
+ */
+const WORKER_TARGET_ROWS = 4;
+
+function workerPanel(slots, pools) {
+  const running = slots.filter(w => w.task_id != null).length;
+  const idle = slots.filter(w => w.task_id == null && w.target != null).length;
+  const free = slots.length - running - idle;
+  const pct = (n, of) => `${of ? (100 * n / of).toFixed(2) : 0}%`;
+  const bar = (r, i, of, title) => `<div class="wk-bar" title="${esc(title)}">`
+    + `<div class="r" style="width:${pct(r, of)}"></div><div class="i" style="width:${pct(i, of)}"></div></div>`;
+
+  /* targets: the busiest first; past WORKER_TARGET_ROWS + 1, the rest are
+   * folded into one row */
+  const byTarget = new Map();
+  for (const w of slots) {
+    if (w.target == null) continue;
+    const t = byTarget.get(w.target) || { target: w.target, running: 0, idle: 0 };
+    if (w.task_id != null) t.running++; else t.idle++;
+    byTarget.set(w.target, t);
+  }
+  const targets = [...byTarget.values()].sort((a, b) =>
+    b.running - a.running || (b.running + b.idle) - (a.running + a.idle) || a.target.localeCompare(b.target));
+  const shown = targets.length > WORKER_TARGET_ROWS + 1 ? targets.slice(0, WORKER_TARGET_ROWS) : targets;
+  const rest = targets.slice(shown.length);
+  if (rest.length) {
+    shown.push({ other: rest.length,
+      running: rest.reduce((n, t) => n + t.running, 0), idle: rest.reduce((n, t) => n + t.idle, 0) });
+  }
+  const targetRows = shown.map(t => {
+    const of = t.running + t.idle;
+    const name = t.other ? `<span class="muted">${t.other} other targets</span>` : esc(t.target);
+    return `<div class="wk-row"><span class="name" title="${esc(t.target || '')}">${name}</span>`
+      + bar(t.running, t.idle, of, `${t.running} running, ${t.idle} idle with a connection`)
+      + `<span class="n">${t.running} / ${of}</span></div>`;
+  }).join('');
+
+  /* pools: at their limit while tasks wait for them */
+  let poolLine = '';
+  if (pools && pools.pools_active > 0) {
+    const held = `${Number(pools.tasks_held).toLocaleString()}${pools.tasks_held_capped ? '+' : ''}`;
+    poolLine = '<div class="wk-sep"></div><div class="wk-pools">' + (pools.pools_at_limit > 0
+      ? `<span class="pill warn">${pools.pools_at_limit} ${pools.pools_at_limit === 1 ? 'pool' : 'pools'} at the limit</span>`
+        + `<span>of ${pools.pools_active} active, holding back ${held} ready ${held === '1' ? 'task' : 'tasks'}</span>`
+      : `<span class="pill">no pool at its limit</span><span>${pools.pools_active} active</span>`) + '</div>';
+  }
+
+  return `<div class="wk-big"><span><b>${running}</b>running</span><span><b>${idle}</b>idle, connected</span>`
+    + `<span><b>${free}</b>free</span><span><b>${slots.length}</b>slots</span></div>`
+    + '<div class="wk-row"><span class="name all">All workers</span>'
+    + bar(running, idle, slots.length, `${running} running, ${idle} idle with a connection, ${free} free`)
+    + `<span class="n">${running} / ${slots.length}</span></div>`
+    + (targetRows ? `<div class="wk-sep"></div>${targetRows}` : '')
+    + poolLine
+    + '<div class="legend"><span><i class="wk-r"></i>running</span><span><i class="wk-i"></i>idle, connected</span>'
+    + '<span><i class="wk-f"></i>free</span></div>';
 }
 
 function renderOrchestrator(el, s, reload) {
