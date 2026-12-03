@@ -43,6 +43,12 @@
  *                     query, fetched with async.get_tasks(), then
  *                     async.finish()ed (2000 slots)
  *   DEMO_QUEUE_FETCH  queue mode, fetch and forget: finished by the fetch
+ *   config             the user database (demo.fake_page)
+ *   analysis           the warehouse controller (demo.fake_page)
+ *   analysis_node_01..10  the 10 servers under analysis that precalculate
+ *                      the KPIs, each for about 10% of the customers
+ *   analysis_dispatch  asynchronous finish: demo.fake_page's KPI block flow
+ *                      nodes, which wait for their runs
  */
 
 \set ON_ERROR_STOP 1
@@ -85,7 +91,9 @@ BEGIN
       WHERE
         t.target != (SELECT self_target FROM async.control)
         AND t.target NOT IN ('SELF', 'DEMO_WIDE', 'DEMO_NARROW', 'DEMO_ASYNC',
-          'DEMO_QUEUE_ACK', 'DEMO_QUEUE_FETCH')),
+          'DEMO_QUEUE_ACK', 'DEMO_QUEUE_FETCH', 'config', 'analysis',
+          'analysis_dispatch')
+        AND t.target NOT LIKE 'analysis\_node\_%'),
       '[]'::JSONB)
     || jsonb_build_array(
       jsonb_build_object('target', 'SELF', 'connection_string', _cs,
@@ -100,7 +108,25 @@ BEGIN
        * async.get_tasks() (no connection needed) */
       jsonb_build_object('target', 'DEMO_QUEUE_ACK', 'max_concurrency', 2000,
         'asynchronous_finish', true, 'default_timeout', '5 minutes'),
-      jsonb_build_object('target', 'DEMO_QUEUE_FETCH', 'max_concurrency', 2000)),
+      jsonb_build_object('target', 'DEMO_QUEUE_FETCH', 'max_concurrency', 2000),
+      /* demo.fake_page: the user database, the warehouse controller, the
+       * target its KPI block flow nodes wait on, and its 10 servers (all
+       * this database, for the demo)
+       */
+      jsonb_build_object('target', 'config', 'connection_string', _cs,
+        'max_concurrency', 4),
+      jsonb_build_object('target', 'analysis', 'connection_string', _cs,
+        'max_concurrency', 6),
+      jsonb_build_object('target', 'analysis_dispatch', 'connection_string', _cs,
+        'max_concurrency', 20, 'asynchronous_finish', true))
+    || (
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'target', format('analysis_node_%s', lpad(i::TEXT, 2, '0')),
+          'connection_string', _cs,
+          'max_concurrency', 4)
+        ORDER BY i)
+      FROM generate_series(1, 10) i),
     'concurrency_pools',
     COALESCE((
       SELECT jsonb_agg(to_jsonb(p))
@@ -2878,6 +2904,212 @@ BEGIN
 END;
 $cfg$ LANGUAGE plpgsql;
 
+/* --- fake_page --------------------------------------------------------------
+ * A page build over a user database (target config), a warehouse controller
+ * (analysis) and the 10 servers under it that precalculate the warehouse's
+ * KPIs (analysis_node_01..10).  Ten levels deep, at most six nodes wide;
+ * [kpi_x] is a flow node computing one KPI block (demo.fake_page_kpi_block):
+ *
+ *    1  load_config
+ *    2  users, accounts, permissions, settings          <- load_config
+ *    3  plan_queries         <- users, accounts
+ *       resolve_segments     <- permissions, settings
+ *       snapshot_config      <- settings
+ *    4  [kpi_marketing], [kpi_product], index_users     <- plan_queries
+ *       [kpi_sales], cache_warm                         <- resolve_segments
+ *       audit                <- snapshot_config
+ *    5  join_activity        <- [kpi_marketing], [kpi_product]
+ *       join_revenue         <- [kpi_sales], index_users
+ *       cache_check          <- cache_warm
+ *       audit_log            <- audit
+ *    6  [kpi_support]        <- join_activity
+ *       [kpi_revenue]        <- join_revenue
+ *       [kpi_retention]      <- join_activity, index_users
+ *    7  rollup               <- [kpi_support], [kpi_revenue]
+ *       trends               <- [kpi_retention]
+ *       [kpi_operations]     <- [kpi_support]
+ *    8  compose_sections     <- rollup, trends, [kpi_operations], cache_check
+ *    9  [kpi_finance]        <- compose_sections
+ *       permissions_check    <- compose_sections, audit_log
+ *   10  publish              <- [kpi_finance], permissions_check
+ *
+ * demo.fake_page_kpi_block, one KPI block over the customers, sharded across
+ * the 10 servers, each with about 10% of the customers:
+ *
+ *   partition -+-> shard_01 (analysis_node_01) -+-> finalize
+ *   (analysis) +-> ...                          |   (analysis)
+ *              +-> shard_10 (analysis_node_10) -+
+ *
+ * partition splits the customers into the shards; each shard computes the
+ * block's inputs for its customers in batches, dynamic steps (steps, 500 by
+ * default, step_sleep_ms each); finalize gates on all 10 shards and verifies
+ * the block.  The flow nodes wait on analysis_dispatch, an asynchronous
+ * finish target, holding no slot.  A run is 8 x 10 x 500 = 40,000 steps and
+ * takes about 5 minutes with the defaults: three blocks at a time compete
+ * for the servers' 4 slots each.  Nodes sleep sleep_ms; fail_pct makes any
+ * node (not step) fail at random.
+ */
+CREATE OR REPLACE FUNCTION demo.fake_page_schema(_description TEXT) RETURNS JSONB AS
+$$
+  SELECT jsonb_build_object('description', _description) || $j$
+    {
+      "type": "object",
+      "properties": {
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 2000,
+                     "description": "average time each node takes (ms)"},
+        "steps": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 500,
+                  "description": "customer batches per shard (each of the 10 servers), per KPI block"},
+        "step_sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 300,
+                          "description": "average time each batch takes (ms)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize times between 0 and 2x"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0,
+                     "description": "chance any node fails (%)"}
+      },
+      "x-order": ["sleep_ms", "steps", "step_sleep_ms", "jitter", "fail_pct"],
+      "additionalProperties": false
+    }$j$::JSONB;
+$$ LANGUAGE SQL IMMUTABLE;
+
+/* a shard of a KPI block: its customers, pushed as batches */
+CREATE OR REPLACE PROCEDURE demo.fpk_shard(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.sc_work(_args);
+  CALL demo.push_n_steps(_args,
+    COALESCE(demo.arg_or_default(_args, 'steps'), 500)::INT,
+    jsonb_build_object('step_ms',
+      COALESCE(demo.arg_or_default(_args, 'step_sleep_ms'), 300)));
+END;
+$$ LANGUAGE plpgsql;
+
+/* one batch of a shard's customers (its time comes with it: no catalog
+ * lookup)
+ */
+CREATE OR REPLACE PROCEDURE demo.fpk_batch(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.sleep_ms(
+    COALESCE((_args.step_arguments->>'step_ms')::FLOAT8, 0),
+    COALESCE((demo.args(_args)->>'jitter')::BOOL, true));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_fake_page() AS
+$cfg$
+BEGIN
+  /* one KPI block: partition, 10 customer shards, a gating finalize */
+  PERFORM flow.configure_flow('demo.fake_page_kpi_block', jsonb_build_object(
+    'argument_schema', demo.fake_page_schema(
+      'one KPI block, sharded by customer over the 10 analysis servers: runs inside demo.fake_page'),
+    'nodes',
+    jsonb_build_array(
+      jsonb_build_object('node', 'demo.fpk_partition', 'target', 'analysis',
+        'routine', 'demo.sc_work'))
+    || (
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'node', format('demo.fpk_shard_%s', lpad(i::TEXT, 2, '0')),
+          'target', format('analysis_node_%s', lpad(i::TEXT, 2, '0')),
+          'node_routine', 'demo.fpk_shard',
+          'step_routine', 'demo.fpk_batch',
+          'dependencies', jsonb_build_array(
+            jsonb_build_object('parent', 'demo.fpk_partition')))
+        ORDER BY i)
+      FROM generate_series(1, 10) i)
+    || jsonb_build_array(
+      jsonb_build_object('node', 'demo.fpk_finalize', 'target', 'analysis',
+        'routine', 'demo.sc_work',
+        'dependencies', (
+          SELECT jsonb_agg(
+            jsonb_build_object(
+              'parent', format('demo.fpk_shard_%s', lpad(i::TEXT, 2, '0')))
+            ORDER BY i)
+          FROM generate_series(1, 10) i)))));
+
+  PERFORM flow.configure_flow('demo.fake_page', jsonb_build_object(
+    'argument_schema', demo.fake_page_schema(
+      'a page build: user database, warehouse controller and the 10 servers that precalculate its KPIs'))
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.fp_load_config", "target": "config", "routine": "demo.sc_work"},
+
+      {"node": "demo.fp_users", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_load_config"}]},
+      {"node": "demo.fp_accounts", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_load_config"}]},
+      {"node": "demo.fp_permissions", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_load_config"}]},
+      {"node": "demo.fp_settings", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_load_config"}]},
+
+      {"node": "demo.fp_plan_queries", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_users"}, {"parent": "demo.fp_accounts"}]},
+      {"node": "demo.fp_resolve_segments", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_permissions"}, {"parent": "demo.fp_settings"}]},
+      {"node": "demo.fp_snapshot_config", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_settings"}]},
+
+      {"node": "demo.fp_kpi_marketing", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_plan_queries"}]},
+      {"node": "demo.fp_kpi_product", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_plan_queries"}]},
+      {"node": "demo.fp_kpi_sales", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_resolve_segments"}]},
+      {"node": "demo.fp_index_users", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_plan_queries"}]},
+      {"node": "demo.fp_cache_warm", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_resolve_segments"}]},
+      {"node": "demo.fp_audit", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_snapshot_config"}]},
+
+      {"node": "demo.fp_join_activity", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_kpi_marketing"}, {"parent": "demo.fp_kpi_product"}]},
+      {"node": "demo.fp_join_revenue", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_kpi_sales"}, {"parent": "demo.fp_index_users"}]},
+      {"node": "demo.fp_cache_check", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_cache_warm"}]},
+      {"node": "demo.fp_audit_log", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_audit"}]},
+
+      {"node": "demo.fp_kpi_support", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_join_activity"}]},
+      {"node": "demo.fp_kpi_revenue", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_join_revenue"}]},
+      {"node": "demo.fp_kpi_retention", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_join_activity"}, {"parent": "demo.fp_index_users"}]},
+
+      {"node": "demo.fp_rollup", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_kpi_support"}, {"parent": "demo.fp_kpi_revenue"}]},
+      {"node": "demo.fp_trends", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_kpi_retention"}]},
+      {"node": "demo.fp_kpi_operations", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_kpi_support"}]},
+
+      {"node": "demo.fp_compose_sections", "target": "analysis", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_rollup"}, {"parent": "demo.fp_trends"},
+                        {"parent": "demo.fp_kpi_operations"}, {"parent": "demo.fp_cache_check"}]},
+
+      {"node": "demo.fp_kpi_finance", "target": "analysis_dispatch",
+       "node_to_flow": "demo.fake_page_kpi_block",
+       "dependencies": [{"parent": "demo.fp_compose_sections"}]},
+      {"node": "demo.fp_permissions_check", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_compose_sections"}, {"parent": "demo.fp_audit_log"}]},
+
+      {"node": "demo.fp_publish", "target": "config", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.fp_kpi_finance"}, {"parent": "demo.fp_permissions_check"}]}
+    ]
+  }$j$::JSONB);
+END;
+$cfg$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE PROCEDURE demo.configure_pipeline() AS
 $cfg$
 BEGIN
@@ -3116,6 +3348,12 @@ VALUES
   ('demo.nested_partner', 'basics',
    'a partner feed that fails by default: demo.nested runs it and recovers',
    '{"sleep_ms": 1500}', '{"failures": false, "sleep_ms": 1500}'),
+  ('demo.fake_page', 'basics',
+   'a page build ten levels deep: a user database (config), a warehouse controller (analysis) and 8 KPI blocks (revenue, sales, marketing, ...), each a flow node running demo.fake_page_kpi_block over the 10 servers under analysis; about 5 minutes',
+   '{}', '{"fail_pct": 5}'),
+  ('demo.fake_page_kpi_block', 'basics',
+   'one KPI block of demo.fake_page: partition the customers on analysis, 10 shards of about 10% of them each (one per server, 500 batches each), then a finalize that gates on all 10 and verifies',
+   '{}', '{"fail_pct": 5}'),
   ('demo.pipeline', 'basics',
    'extract -> 6 parallel transform steps -> load -> report',
    '{}', '{"fail_part": 3}'),
@@ -3214,6 +3452,7 @@ BEGIN
   CALL demo.configure_pipeline();
   CALL demo.configure_showcase();
   CALL demo.configure_nested();
+  CALL demo.configure_fake_page();
   CALL demo.configure_stress_step_fanout();
   CALL demo.configure_stress_dag_wide();
   CALL demo.configure_stress_dag_deep();

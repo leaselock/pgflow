@@ -758,10 +758,9 @@ async function loadExpanded(nodes, prefix = '', into = new Map()) {
   return into;
 }
 
-/* expand flow nodes in the graphs: a setting, kept like the layout */
+/* expand flow nodes in the graphs: for the page only, so every flow and
+   run opens collapsed */
 const expandFlows = {
-  get: () => { try { return localStorage.getItem('pgflow.expandFlows') === '1'; } catch { return false; } },
-  set: v => { try { localStorage.setItem('pgflow.expandFlows', v ? '1' : '0'); } catch { /* not kept */ } },
   label: v => v ? 'Collapse flows' : 'Expand flows',
 };
 
@@ -1279,6 +1278,11 @@ async function pageRuns(query) {
   const q = new URLSearchParams(query);
   let limit = 50;
   let offset = Number(q.get('offset') || 0);
+  /* child runs (flow nodes, steps that run a flow) are hidden unless asked
+     for: a large nested run would bury the top level runs, the ones watched
+     and cancelled.  A flow or ID filter is explicit, so it shows them */
+  const explicit = !!(q.get('flow') || q.get('id'));
+  const showChildren = explicit || q.get('children') === '1';
   let configs = [];
   try { configs = await api.get('flow_configs', { select: 'flow', order: 'flow' }); } catch { /* ignore */ }
 
@@ -1289,7 +1293,7 @@ async function pageRuns(query) {
         <label>Flow <select id="f-flow"><option value="">all</option>${configs.map(c => `<option ${q.get('flow') === c.flow ? 'selected' : ''}>${esc(c.flow)}</option>`).join('')}</select></label>
         <label>Status <select id="f-status"><option value="">any</option>${['Running', 'Finished', 'Failed', 'Cancelled'].map(s => `<option ${q.get('status') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
         <label>Flow ID <input id="f-id" type="number" style="width:110px" value="${esc(q.get('id') || '')}"></label>
-        <label><input type="checkbox" id="f-top" ${q.get('top') === '1' ? 'checked' : ''}> top-level only</label>
+        <label title="${explicit ? 'a flow or ID filter includes child runs' : 'runs started by a flow node or a step of another run'}"><input type="checkbox" id="f-children" ${showChildren ? 'checked' : ''} ${explicit ? 'disabled' : ''}> show child runs</label>
       </div>
       <div id="runs-scroll" class="scroll nowrap"></div>
       <div id="runs-pager"></div>
@@ -1311,10 +1315,10 @@ async function pageRuns(query) {
     if ($('#f-flow').value) p.set('flow', $('#f-flow').value);
     if ($('#f-status').value) p.set('status', $('#f-status').value);
     if ($('#f-id').value) p.set('id', $('#f-id').value);
-    if ($('#f-top').checked) p.set('top', '1');
+    if ($('#f-children').checked && !$('#f-children').disabled) p.set('children', '1');
     location.hash = '#/runs' + (p.toString() ? '?' + p : '');
   };
-  ['#f-flow', '#f-status', '#f-top'].forEach(s => { $(s).onchange = applyFilters; });
+  ['#f-flow', '#f-status', '#f-children'].forEach(s => { $(s).onchange = applyFilters; });
   $('#f-id').onchange = applyFilters;
   if ($('#newrun')) $('#newrun').onclick = () => runFlowDialog(null, configs.map(c => c.flow));
 
@@ -1324,7 +1328,7 @@ async function pageRuns(query) {
     if (q.get('flow')) params.flow = 'eq.' + q.get('flow');
     if (q.get('status')) params.status = 'eq.' + q.get('status');
     if (q.get('id')) params.flow_id = 'eq.' + q.get('id');
-    if (q.get('top') === '1') params.parent_flow_id = 'is.null';
+    if (!showChildren) params.parent_flow_id = 'is.null';
     try {
       const { rows, total } = await api.get('flow_runs', params, { count: 'exact' });
       $('#runs-scroll').innerHTML = runsTable(rows);
@@ -1562,7 +1566,7 @@ async function pageRun(id, pickNode = null) {
     rankdir: localStorage.getItem('pgflow.rankdir') || 'auto',
     taskStatus: '',
     tab: 'nodes',
-    expand: expandFlows.get(),   /* flow nodes drawn expanded */
+    expand: false,   /* flow nodes drawn expanded */
   };
 
   /* layout: side column (summary, arguments) | graph above a tabbed
@@ -1617,7 +1621,6 @@ async function pageRun(id, pickNode = null) {
   /* expand / collapse the flow nodes: reloads the run, and its child runs */
   $('#expand').onclick = () => {
     view.expand = !view.expand;
-    expandFlows.set(view.expand);
     $('#expand').textContent = expandFlows.label(view.expand);
     load(true);
   };
@@ -1816,7 +1819,7 @@ async function pageFlows() {
     el.innerHTML = (d.flows ? '<button class="danger" id="demo-drop">Drop demo flows</button>' : '') +
       `<button id="demo-install">${d.flows ? 'Reinstall' : 'Install'} demo flows</button>`;
     $('#demo-install').onclick = () => confirmDialog(`${d.flows ? 'Reinstall' : 'Install'} demo flows`,
-      `Creates the <code>demo.*</code> example and stress-test flows and the <code>DEMO_WIDE</code>, <code>DEMO_NARROW</code> and <code>DEMO_ASYNC</code> targets (runs <code>CALL demo.install()</code>).${d.flows ? ' Existing demo flow configurations are replaced; run history is kept.' : ''}`,
+      `Creates the <code>demo.*</code> example and stress-test flows and the <code>DEMO_WIDE</code>, <code>DEMO_NARROW</code> and <code>DEMO_ASYNC</code> targets, and <code>demo.fake_page</code>'s (<code>config</code>, <code>analysis</code> and its servers) (runs <code>CALL demo.install()</code>).${d.flows ? ' Existing demo flow configurations are replaced; run history is kept.' : ''}`,
       d.flows ? 'Reinstall' : 'Install', async () => {
         const n = await api.rpc('install_demo');
         toast(`${n} demo flows installed`);
@@ -2115,7 +2118,7 @@ async function pageFlow(name) {
   let selected = null;
   const g = configGraphData(cfg);
   /* flow nodes drawn expanded: the graphs of the flows they run */
-  let expand = expandFlows.get(), expanded = new Map(), shown = expandGraph(g);
+  let expand = false, expanded = new Map(), shown = expandGraph(g);
   const draw = (resetView = false) => renderGraph($('#graph'), buildDot(shown.nodes, shown.edges,
     { rankdir, selected, start: [name], clusters: shown.clusters, terminals: shown.terminals }), id => {
     /* a flow node opens the flow it runs; a node inside an expanded flow node
@@ -2132,7 +2135,7 @@ async function pageFlow(name) {
     shown = expandGraph(g, expanded);
   };
   $('#expand').hidden = !g.nodes.some(n => n.runsFlow);
-  $('#expand').onclick = async () => { expand = !expand; expandFlows.set(expand); await setExpand(); draw(true); };
+  $('#expand').onclick = async () => { expand = !expand; await setExpand(); draw(true); };
   await setExpand();
   $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
   columnSplitter($('.flow-grid'), 'pgflow.split.flow', () => applyView($('#graph')));
