@@ -25,9 +25,10 @@ browser ──> nginx (web/ + /api proxy) ──> PostgREST ──> pgflow_api �
 |---|---|---|---|
 | Dashboard | orchestrator status, task/flow counters, 60‑minute throughput, worker slots by state (overall and for the busiest targets, and how many concurrency pools are at their limit while tasks wait), recent runs, the oldest snapshot in the database (shown after 10 seconds, flagged after a minute: while it's held, vacuum can't clean up after the orchestrator) | pause / resume orchestrator | start / stop orchestrator |
 | Flow runs | filterable list, run detail with a live DAG (status‑colored; flow nodes can be expanded in place, child runs included), node and step tables, errors, child flows, library graphviz source | run a flow (arguments, priority, node subset), cancel, re‑run, restart from a node, set flow/step priority | |
-| Flows | configured flows, dependency graph (flow nodes can be expanded in place), node settings, recent runs | run | create / edit flow configuration (JSON with live graph preview, validation and cycle check) |
-| Tasks | filter by state, failed, target, flow, query text, source; async's internal plumbing tasks (`async.self`) hidden unless "show internal" is ticked; task detail | finish / fail / cancel tasks (bulk), restart standalone tasks | push ad‑hoc tasks |
-| Targets & pools | targets with load stats, pool usage (limit in force, and whether it was set for now), workers, orchestrator settings | set a pool's limit until the orchestrator restarts (or back to the configured one) | edit the async configuration (control, targets, pools), test target connections, toggle debug log |
+| Flows | configured flows, dependency graph (flow nodes can be expanded in place), node settings, recent runs, the last run next to Run (kept current); picking a node in the graph finds its row and shows its routine (its step routine when it has none) | run |
+| Nodes | a node's page (linked from flow and target pages): its configuration, flows, routines with source, static steps and their arguments, and its last 20 runs, each opening the run with the node picked to show its tasks | | | create / edit flow configuration (JSON with live graph preview, validation and cycle check) |
+| Tasks | filter by state, failed, target, flow, query text, source; internal tasks (async's plumbing on `async.self`, and system tasks at priority ‑99, shown as SYS) hidden unless "show internal" is ticked; task detail | finish / fail / cancel tasks (bulk), restart standalone tasks, run a task's query again as a new task (not internal tasks) | push ad‑hoc tasks |
+| Targets & pools | targets with load stats, pool usage (limit in force, and whether it was set for now), workers, orchestrator settings; a target's page: its configuration, load, the flow nodes that run on it, what its workers are running, links to its tasks; a pool's page (pools made on the fly too, while they have work): its limit and where it comes from, what made it, what runs in it and what waits for it, next to run first | set a pool's limit until the orchestrator restarts (or back to the configured one) | edit the async configuration (control, targets, pools), test target connections, toggle debug log |
 | Server log | live tail with filter (`async.tail_once`) | | |
 
 ### Screenshots
@@ -686,14 +687,14 @@ Views (GET, with the usual PostgREST filtering): `whoami`, `server_info`,
 `control`, `dashboard`, `task_throughput`, `targets`, `concurrency_pools`, `pool_summary`,
 `workers`, `tasks`, `server_log`, `flow_runs`, `flow_run_nodes`,
 `flow_run_dependencies`, `flow_run_tasks`, `flow_configs`, `flow_config_nodes`,
-`flow_config_dependencies`.
+`flow_config_dependencies`, `node_steps`.
 
 RPC (`/rpc/<name>`):
 
 | Function | Role |
 |---|---|
-| `flow_config(_flow)`, `flow_graphviz(_flow_id)`, `tail_log(_after_id, _grep, _limit)` | viewer |
-| `run_flow(_flow, _arguments, _only_these_nodes, _priority)`, `rerun_flow(_flow_id)`, `cancel_flow(_flow_id)`, `restart_flow(_flow_id, _node)`, `set_flow_priority(_flow_id, _priority)`, `set_step_priority(_flow_id, _task_id, _priority)`, `cancel_tasks(_task_ids, _message)`, `finish_tasks(_task_ids, _failed, _message)`, `restart_task(_task_id)`, `pause_orchestrator()`, `resume_orchestrator()` | operator |
+| `flow_config(_flow)`, `flow_graphviz(_flow_id)`, `node_runs(_node, _limit)`, `pool_tasks(_pool, _limit)`, `tail_log(_after_id, _grep, _limit)` | viewer |
+| `run_flow(_flow, _arguments, _only_these_nodes, _priority)`, `rerun_flow(_flow_id)`, `cancel_flow(_flow_id)`, `restart_flow(_flow_id, _node)`, `set_flow_priority(_flow_id, _priority)`, `set_step_priority(_flow_id, _task_id, _priority)`, `cancel_tasks(_task_ids, _message)`, `finish_tasks(_task_ids, _failed, _message)`, `restart_task(_task_id)`, `invoke_task_query(_task_id)`, `pause_orchestrator()`, `resume_orchestrator()` | operator |
 | `configure_flow(_flow, _configuration, _append)`, `async_config()`, `configure_async(_configuration)`, `push_task(…)`, `test_target(_target)`, `start_orchestrator(_force)`, `stop_orchestrator()`, `set_debug_log(_enabled)` | admin |
 
 Example:

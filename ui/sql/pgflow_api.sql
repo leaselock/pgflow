@@ -673,6 +673,66 @@ CREATE OR REPLACE VIEW pgflow_api.pool_summary AS
     ) x
   ) h ON p.waiting AND p.workers >= p.max_workers;
 
+/* A pool's tasks, for its console page: the ones running in it (holding a
+ * worker), and the first _limit waiting for it, next to run first.  Both are
+ * read through what async itself uses: the worker slots, and the index it
+ * fetches a pool's ready tasks with (concurrency_pool, priority, entered).
+ * Flow tasks carry their run, node, flow, and the flow's concurrency group
+ * routine (what makes a pool on the fly, a pool per customer, say).
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.pool_tasks(
+  _pool TEXT,
+  _limit INT DEFAULT 50)
+  RETURNS TABLE (
+    kind TEXT,
+    task_id BIGINT,
+    target TEXT,
+    priority INT,
+    entered TIMESTAMPTZ,
+    consumed TIMESTAMPTZ,
+    flow_id BIGINT,
+    node TEXT,
+    flow TEXT,
+    concurrency_group_routine TEXT,
+    query TEXT) AS
+$$
+  SELECT
+    q.kind,
+    r.task_id,
+    r.target,
+    r.priority,
+    r.entered,
+    r.consumed,
+    f.flow_id,
+    r.task_data->>'node',
+    f.flow,
+    fc.concurrency_group_routine,
+    replace(r.query, '##flow.TASK_ID##', r.task_id::TEXT)
+  FROM
+  (
+    SELECT 'running' AS kind, w.task_id, 0 AS n
+    FROM async.v_worker_info w
+    WHERE w.concurrency_pool = _pool AND w.task_id IS NOT NULL
+    UNION ALL
+    SELECT 'waiting', x.task_id, row_number() OVER ()
+    FROM
+    (
+      SELECT t.task_id
+      FROM async.task_running t
+      WHERE
+        async.task_execution_state(t) = 'READY'
+        AND COALESCE(t.source, '') != 'async.finish'
+        AND t.concurrency_pool = _pool
+      ORDER BY t.priority, t.entered
+      LIMIT _limit
+    ) x
+  ) q
+  JOIN async.task_running r USING (task_id)
+  LEFT JOIN flow.flow f ON f.flow_id = (r.task_data->>'flow_id')::BIGINT
+  LEFT JOIN flow.flow_configuration fc ON fc.flow = f.flow
+  ORDER BY q.kind, q.n, r.consumed;
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
+
 CREATE OR REPLACE VIEW pgflow_api.workers AS
   SELECT
     slot,
@@ -910,6 +970,70 @@ CREATE OR REPLACE VIEW pgflow_api.flow_config_nodes AS
 CREATE OR REPLACE VIEW pgflow_api.flow_config_dependencies AS
   SELECT flow, parent, child, continue_on_failure
   FROM flow.dependency_configuration;
+
+/* A node's static steps: one step task per row, called with its arguments */
+CREATE OR REPLACE VIEW pgflow_api.node_steps AS
+  SELECT s.node, s.arguments
+  FROM flow.step s;
+
+/* A node's last runs, across the flows it's in: how the node did in each
+ * (status, steps, run time) beside how the run did.  A node's tasks only
+ * mean something within a run, and are found through it: the flow task
+ * indexes lead with flow_id, so the runs come first (the latest of each
+ * flow the node is in), then the node's status in each, by (flow_id, node).
+ * A run limited to other nodes (only_these_nodes) has no row for it.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.node_runs(
+  _node TEXT,
+  _limit INT DEFAULT 20)
+  RETURNS TABLE (
+    flow_id BIGINT,
+    flow TEXT,
+    run_status TEXT,
+    status TEXT,
+    steps BIGINT,
+    steps_finished BIGINT,
+    steps_failed BIGINT,
+    started TIMESTAMPTZ,
+    finished TIMESTAMPTZ,
+    run_time TEXT) AS
+$$
+  SELECT
+    f.flow_id,
+    f.flow,
+    r.status,
+    s.status,
+    s.steps,
+    s.steps_finished,
+    s.steps_failed,
+    s.started,
+    s.finished,
+    s.run_time
+  FROM
+  (
+    SELECT f.flow_id, f.flow
+    FROM flow.flow_node fn
+    CROSS JOIN LATERAL
+    (
+      SELECT f.flow_id, f.flow
+      FROM flow.flow f
+      WHERE f.flow = fn.flow
+      ORDER BY f.flow_id DESC
+      LIMIT _limit
+    ) f
+    WHERE fn.node = _node
+    ORDER BY f.flow_id DESC
+    LIMIT _limit
+  ) f
+  JOIN pgflow_api.flow_runs r USING (flow_id)
+  CROSS JOIN LATERAL
+  (
+    SELECT *
+    FROM flow.v_flow_node_status s
+    WHERE s.flow_id = f.flow_id AND s.node = _node
+  ) s
+  ORDER BY f.flow_id DESC;
+$$ LANGUAGE SQL STABLE SECURITY DEFINER;
 
 CREATE OR REPLACE VIEW pgflow_api.dashboard AS
   SELECT
@@ -1433,6 +1557,19 @@ BEGIN
     RAISE EXCEPTION 'task % does not exist or is not finished', _task_id;
   END IF;
 
+  /* internal tasks: async's own target, or the system priority (-99) */
+  IF EXISTS (
+    SELECT 1
+    FROM async.task_complete t
+    CROSS JOIN async.control c
+    WHERE
+      t.task_id = _task_id
+      AND (t.target = c.self_target OR t.priority = -99))
+  THEN
+    RAISE EXCEPTION 'task % is internal: it can''t be restarted from here',
+      _task_id;
+  END IF;
+
   PERFORM async.restart_task(_task_id);
 END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
@@ -1815,6 +1952,67 @@ BEGIN
 END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
 
+/* Run a task's query again, as a new standalone task: same query, target
+ * and pool, through the orchestrator (pools and limits apply).  Operators
+ * run only queries that already exist as tasks, never SQL they type.  A
+ * flow task's query is taken as it ran (##flow.TASK_ID## filled in with the
+ * old task's id); the new task carries no task data, so the run doesn't
+ * track it.  Internal tasks (async's own target, or the system priority,
+ * -99: housekeeping) are refused.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.invoke_task_query(_task_id BIGINT)
+  RETURNS BIGINT AS
+$$
+DECLARE
+  _t RECORD;
+BEGIN
+  PERFORM pgflow_api.require('operator');
+
+  SELECT
+    t.task_id,
+    replace(t.query, '##flow.TASK_ID##', t.task_id::TEXT) AS query,
+    t.target,
+    t.concurrency_pool,
+    t.priority,
+    t.target = c.self_target AS internal_target
+  INTO _t
+  FROM async.task t
+  CROSS JOIN async.control c
+  WHERE t.task_id = _task_id;
+
+  IF NOT FOUND
+  THEN
+    RAISE EXCEPTION 'task % does not exist (it may have been purged)',
+      _task_id;
+  END IF;
+
+  IF _t.internal_target OR _t.priority = -99
+  THEN
+    RAISE EXCEPTION 'task % is internal: its query can''t be run from here',
+      _task_id;
+  END IF;
+
+  IF COALESCE(_t.query, '') = ''
+  THEN
+    RAISE EXCEPTION 'task % has no query to run', _task_id;
+  END IF;
+
+  RETURN async.push_task(
+    async.task(
+      _t.query,
+      _t.target,
+      NULL,
+      /* negative priorities are the orchestrator's */
+      greatest(COALESCE(_t.priority, 0), 0),
+      _t.concurrency_pool),
+    'EXECUTE',
+    format(
+      'pgflow_api (%s): query of task %s',
+      pgflow_api.request_role(),
+      _task_id));
+END;
+$$ LANGUAGE PLPGSQL SECURITY DEFINER;
+
 /* check that a target is reachable */
 CREATE OR REPLACE FUNCTION pgflow_api.test_target(_target TEXT)
   RETURNS TEXT AS
@@ -1918,6 +2116,8 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.flow_config(TEXT),
   pgflow_api.flow_code(TEXT),
   pgflow_api.routine_source(TEXT, TEXT),
+  pgflow_api.node_runs(TEXT, INT),
+  pgflow_api.pool_tasks(TEXT, INT),
   pgflow_api.tail_log(BIGINT, TEXT, INT)
 TO pgflow_viewer;
 
@@ -1930,6 +2130,7 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.set_step_priority(BIGINT, BIGINT, INT),
   pgflow_api.cancel_tasks(BIGINT[], TEXT),
   pgflow_api.restart_task(BIGINT),
+  pgflow_api.invoke_task_query(BIGINT),
   pgflow_api.set_pool_limit(TEXT, INT),
   pgflow_api.finish_tasks(BIGINT[], BOOL, TEXT),
   pgflow_api.pause_orchestrator(),

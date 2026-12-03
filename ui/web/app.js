@@ -1016,6 +1016,12 @@ function head(title, extra = '', crumbs = '') {
   return `${crumbs ? `<div class="crumbs">${crumbs}</div>` : ''}<div class="page-head"><h1>${esc(title)}</h1><div class="grow"></div>${extra}</div>`;
 }
 
+/* pages of their own for nodes and targets */
+const nodeHref = n => `#/nodes/${encodeURIComponent(n)}`;
+const targetHref = t => `#/targets/${encodeURIComponent(t)}`;
+const targetLink = t => t ? `<a href="${targetHref(t)}">${esc(t)}</a>` : '';
+const poolLink = p => p ? `<a href="#/pools/${encodeURIComponent(p)}">${esc(p)}</a>` : '';
+
 function errorBox(e) {
   return `<div class="card"><div class="err-text">${esc(e.message)}</div></div>`;
 }
@@ -1118,7 +1124,7 @@ function workerPanel(slots, pools) {
   }
   const targetRows = shown.map(t => {
     const of = t.running + t.idle;
-    const name = t.other ? `<span class="muted">${t.other} other targets</span>` : esc(t.target);
+    const name = t.other ? `<span class="muted">${t.other} other targets</span>` : targetLink(t.target);
     return `<div class="wk-row"><span class="name" title="${esc(t.target || '')}">${name}</span>`
       + bar(t.running, t.idle, of, `${t.running} running, ${t.idle} idle with a connection`)
       + `<span class="n">${t.running} / ${of}</span></div>`;
@@ -1476,7 +1482,7 @@ async function runFlowDialog(flow, flows) {
 
 /* ---------- run detail */
 
-async function pageRun(id) {
+async function pageRun(id, pickNode = null) {
   let run;
   try {
     const rows = await api.get('flow_runs', { flow_id: 'eq.' + id });
@@ -1485,7 +1491,8 @@ async function pageRun(id) {
   if (!run) { app().innerHTML = head(`Flow run #${id}`) + errorBox(new Error('Not found')); return; }
 
   const view = {
-    selected: null,
+    /* a node picked from the URL (#/runs/id?node=x): its tasks show */
+    selected: pickNode,
     rankdir: localStorage.getItem('pgflow.rankdir') || 'auto',
     taskStatus: '',
     tab: 'nodes',
@@ -1529,6 +1536,7 @@ async function pageRun(id) {
     $('#task-filter').hidden = tab !== 'tasks';
   };
   $$('.tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+  if (pickNode) showTab('tasks');
   /* picking a node (graph or table) shows that node's tasks */
   const selectNode = node => { view.selected = node; showTab('tasks'); load(true); };
   /* graph click: a flow node opens its child run, once there is one; a node
@@ -1702,7 +1710,7 @@ async function pageRun(id) {
 
       $('#nodes').innerHTML = table(nodes, [
         { key: 'node', label: 'Node', render: r => `<b>${esc(r.node)}</b>` },
-        { key: 'target', label: 'Target' },
+        { label: 'Target', render: r => targetLink(r.target) },
         { label: 'Status', render: r => badge(r.status) },
         { label: 'Steps', render: r => r.steps ? `${r.steps_finished}/${r.steps}${r.steps_failed ? ` <span class="err-text">${r.steps_failed} failed</span>` : ''}${r.steps_running ? ` <span class="muted">${r.steps_running} running</span>` : ''}` : '<span class="muted">-</span>' },
         { label: 'Started', render: r => timeCell(r.started) },
@@ -1896,6 +1904,7 @@ async function pageFlow(name) {
   try { cfg = await api.rpcGet('flow_config', { _flow: name }); } catch (e) { app().innerHTML = head(name) + errorBox(e); return; }
   if (!cfg) { app().innerHTML = head(name) + errorBox(new Error('Flow not found')); return; }
   const btns = [];
+  btns.push('<span id="last-run" class="last-run"></span>');
   if (can.operate()) btns.push('<button class="primary" id="run">Run</button>');
   if (can.admin()) btns.push(`<a class="btn" href="#/flows/${encodeURIComponent(name)}/edit">Edit</a>`);
 
@@ -1994,7 +2003,7 @@ async function pageFlow(name) {
     if (n && n.runsFlow) { location.hash = `#/flows/${encodeURIComponent(n.runsFlow)}`; return; }
     const sub = expanded.get(clusterOf(id));
     if (sub) { location.hash = `#/flows/${encodeURIComponent(sub.flow)}`; return; }
-    selected = id; draw(); highlight();
+    selected = id; draw(); highlight(true); followCode(id);
   }, { resetView });
   const setExpand = async () => {
     $('#expand').textContent = expandFlows.label(expand);
@@ -2011,13 +2020,13 @@ async function pageFlow(name) {
   $('#n-nodes').textContent = nodes.length;
   const renderNodes = () => {
   $('#nodes').innerHTML = table(nodes, [
-    { key: 'node', label: 'Node', render: r => `<b>${esc(r.node)}</b>` },
-    { key: 'target', label: 'Target' },
+    { key: 'node', label: 'Node', render: r => `<a href="${nodeHref(r.node)}"><b>${esc(r.node)}</b></a>` },
+    { label: 'Target', render: r => targetLink(r.target) },
     /* the routine is picked as pgflow does (the first one set, '' included);
        '' means the node, or its steps, run nothing themselves */
-    { label: 'Routine', cls: 'mono', render: r => { if (r.empty) return ''; const s = r.node_routine ?? r.routine ?? r.node; return s === '' ? noRoutine('the node', r.static_steps) : codeLink(s, r.node, 'node'); } },
+    { label: 'Routine', cls: 'mono', render: r => { if (r.empty) return ''; if (r.node_to_flow) return '<span class="muted" title="flow.run_node_flow() runs the flow">runs a flow</span>'; const s = r.node_routine ?? r.routine ?? r.node; return s === '' ? noRoutine('the node', r.static_steps) : codeLink(s, r.node, 'node'); } },
     { label: 'Step routine', cls: 'mono', render: r => { const s = r.step_routine ?? (r.static_steps ? (r.routine ?? r.node) : null); return s === '' ? noRoutine('its steps') : s ? codeLink(s, r.node, 'step') : ''; } },
-    { key: 'static_steps', label: 'Static steps', cls: 'num' },
+    { label: 'Static steps', cls: 'num', render: r => r.static_steps ? `<a href="${nodeHref(r.node)}?steps" title="the node's steps and their arguments">${r.static_steps}</a>` : '0' },
     { label: 'Options', render: r => [r.empty && 'empty', r.synchronous && 'synchronous', !r.all_steps_must_complete && 'steps may fail', r.steps_to_flow && `steps→${r.steps_to_flow}`, r.node_to_flow && `runs flow ${r.node_to_flow}`, r.priority !== null && `priority ${r.priority}`, r.track_yielded && r.track_yielded !== 'steps' && `track yielded: ${r.track_yielded}`].filter(Boolean).map(esc).join(', ') },
     { label: 'Timeouts', render: r => [r.node_timeout && `node ${r.node_timeout}`, r.step_timeout && `step ${r.step_timeout}`].filter(Boolean).map(esc).join(', ') },
   ], { rowKey: 'node' });
@@ -2036,7 +2045,43 @@ async function pageFlow(name) {
     renderNodes();
     highlight();
   });
-  const highlight =() => $$('#nodes tbody tr').forEach(tr => { tr.style.outline = tr.dataset.key === selected ? '2px solid var(--accent)' : ''; });
+  /* the selected node's row: outlined, and (when picked in the graph)
+   * scrolled into view in the Nodes tab */
+  const highlight = (reveal = false) => {
+    let row = null;
+    $$('#nodes tbody tr').forEach(tr => {
+      const on = tr.dataset.key === selected;
+      tr.style.outline = on ? '2px solid var(--accent)' : '';
+      if (on) row = tr;
+    });
+    if (reveal && row) { showTab('nodes'); row.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+  };
+  /* the Code panel follows the selected node: its routine, else (empty, or
+   * '' with static steps doing the work) its step routine */
+  const followCode = node => {
+    const i = codeFor(node, 'node') > 0 ? codeFor(node, 'node') : codeFor(node, 'step');
+    if (i > 0) showCode(i);
+  };
+
+  /* the last run, next to Run: kept current while the page is open */
+  let failedAt = { flowId: null, node: null };
+  const lastRun = async () => {
+    const [r] = await api.get('flow_runs', { flow: 'eq.' + name, order: 'flow_id.desc', limit: 1,
+      select: 'flow_id,status,complete,created,run_time,count_nodes,count_finished_nodes' });
+    if (!r) { $('#last-run').innerHTML = '<span class="muted">never run</span>'; return; }
+    let detail = `${ago(r.created)} · ${r.run_time}`;
+    if (!r.complete) detail = `${r.count_finished_nodes}/${r.count_nodes} nodes · ${r.run_time}`;
+    else if (r.status === 'Failed') {
+      if (failedAt.flowId !== r.flow_id) {
+        const f = await api.get('flow_run_nodes', { flow_id: 'eq.' + r.flow_id, status: 'eq.Failed', select: 'node', order: 'finished', limit: 1 });
+        failedAt = { flowId: r.flow_id, node: f[0] ? f[0].node : null };
+      }
+      if (failedAt.node) detail = `at ${failedAt.node} · ${detail}`;
+    }
+    $('#last-run').innerHTML = `<a href="#/runs/${r.flow_id}">Last run #${r.flow_id}</a>${badge(r.status)}<span class="muted">${esc(detail)}</span>`;
+  };
+  lastRun().catch(() => {});
+  every(3000, lastRun);
 
   const runs = await runsP;
   $('#runs').innerHTML = table(runs, [
@@ -2166,14 +2211,21 @@ async function pageFlowEdit(name) {
 
 /* ---------- tasks */
 
+/* priority -99 is the system's (async housekeeping): shown as SYS */
+const SYSTEM_PRIORITY = -99;
+const prioCell = r => r.priority === SYSTEM_PRIORITY
+  ? '<span class="muted" title="system task (priority -99): async housekeeping">SYS</span>' : esc(r.priority);
+
 async function pageTasks(query) {
   const q = new URLSearchParams(query);
   const limit = 100;
   let offset = 0;
   let targets = [];
-  /* async's internal target (control.self_target, normally async.self) carries
-     plumbing tasks such as async.finish deliveries to the orchestrator; they
-     are hidden unless "show internal" is ticked or that target is chosen */
+  /* internal tasks: on async's internal target (control.self_target,
+     normally async.self: plumbing such as async.finish deliveries to the
+     orchestrator), or at the system priority (-99: housekeeping such as
+     async.count_tasks).  Hidden unless "show internal" is ticked (or, for
+     the internal target, it's the target chosen) */
   let selfTarget = null;
   try {
     const rows = await api.get('target_names', { select: 'target,is_self_target', order: 'target' });
@@ -2190,7 +2242,7 @@ async function pageTasks(query) {
         <label>State <select id="f-state"><option value="">any</option>${['READY', 'RUNNING', 'YIELDED', 'FINISHED'].map(s => `<option ${q.get('state') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
         <label><input type="checkbox" id="f-failed" ${q.get('failed') === '1' ? 'checked' : ''}> failed only</label>
         <label>Target <select id="f-target"><option value="">any</option>${targets.map(t => `<option value="${esc(t)}" ${q.get('target') === t ? 'selected' : ''}>${esc(t)}${t === selfTarget ? ' (internal)' : ''}</option>`).join('')}</select></label>
-        ${selfTarget ? `<label title="Tasks on ${esc(selfTarget)}: async plumbing, such as delivering finish events to the orchestrator"><input type="checkbox" id="f-internal" ${q.get('internal') === '1' ? 'checked' : ''}> show internal</label>` : ''}
+        <label title="Tasks on ${esc(selfTarget || 'async\'s internal target')} (async plumbing, such as delivering finish events to the orchestrator) and system tasks (priority -99: housekeeping)"><input type="checkbox" id="f-internal" ${q.get('internal') === '1' ? 'checked' : ''}> show internal</label>
         <label>Flow ID <input id="f-flow" type="number" style="width:100px" value="${esc(q.get('flow_id') || '')}"></label>
         <label>Query contains <input id="f-q" style="width:180px" value="${esc(q.get('q') || '')}"></label>
         <label>Source <input id="f-src" style="width:140px" value="${esc(q.get('source') || '')}"></label>
@@ -2254,6 +2306,7 @@ async function pageTasks(query) {
     if (q.get('failed') === '1') params.failed = 'is.true';
     if (q.get('target')) params.target = 'eq.' + q.get('target');
     else if (selfTarget && q.get('internal') !== '1') params.target = 'neq.' + selfTarget;
+    if (q.get('internal') !== '1' && q.get('target') !== selfTarget) params.or = '(priority.is.null,priority.neq.-99)';
     if (q.get('flow_id')) params.flow_id = 'eq.' + q.get('flow_id');
     if (q.get('q')) params.query = `ilike.*${q.get('q')}*`;
     if (q.get('source')) params.source = `ilike.*${q.get('source')}*`;
@@ -2262,8 +2315,8 @@ async function pageTasks(query) {
       const cols = [
         { label: 'ID', cls: 'num', render: r => `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` },
         { label: 'State', render: r => badge(r.state === 'FINISHED' ? (r.finish_status || 'FINISHED') : r.state, r.state === 'FINISHED' && r.failed ? 'bad' : undefined) },
-        { key: 'target', label: 'Target' },
-        { key: 'priority', label: 'Prio', cls: 'num' },
+        { label: 'Target', render: r => targetLink(r.target) },
+        { label: 'Prio', cls: 'num', render: prioCell },
         { label: 'Entered', render: r => timeCell(r.entered) },
         { key: 'run_time', label: 'Run time' },
         { label: 'Flow', render: r => r.flow_id ? `<a href="#/runs/${r.flow_id}">#${r.flow_id}</a> <span class="muted">${esc(r.node)}</span>` : '' },
@@ -2272,10 +2325,11 @@ async function pageTasks(query) {
       ];
       if (can.operate()) cols.unshift({ label: '', render: r => r.state !== 'FINISHED' ? `<input type="checkbox" data-sel="${r.task_id}" ${selected.has(String(r.task_id)) ? 'checked' : ''}>` : '' });
       const top = $('#tasks').scrollTop;
-      $('#tasks').innerHTML = table(rows, cols, { onRow: true, empty: 'No tasks match.' });
+      /* the ID opens the task; the row itself doesn't (its cells hold
+         other links, and a checkbox) */
+      $('#tasks').innerHTML = table(rows, cols, { empty: 'No tasks match.' });
       $('#tasks').scrollTop = top;
       $('#tasks-pager').innerHTML = pager(offset, limit, null, rows.length);
-      bindRows($('#tasks'), rows, r => { location.hash = `#/tasks/${r.task_id}`; });
       $$('[data-sel]', $('#tasks')).forEach(cb => cb.onchange = () => { cb.checked ? selected.add(cb.dataset.sel) : selected.delete(cb.dataset.sel); updateSel(); });
       $$('[data-page]', $('#tasks-pager')).forEach(b => b.onclick = () => { offset = Math.max(0, offset + (b.dataset.page === 'next' ? limit : -limit)); $('#tasks').scrollTop = 0; load(); });
     } catch (e) { $('#tasks').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; $('#tasks-pager').innerHTML = ''; }
@@ -2285,10 +2339,15 @@ async function pageTasks(query) {
 }
 
 async function pageTask(id) {
+  let selfTarget = null;
+  try { selfTarget = ((await api.get('target_names', { is_self_target: 'is.true', select: 'target' }))[0] || {}).target || null; } catch { /* ignore */ }
   const load = async () => {
     let t;
     try { t = (await api.get('tasks', { task_id: 'eq.' + id }))[0]; } catch (e) { app().innerHTML = head(`Task #${id}`) + errorBox(e); return null; }
     if (!t) { app().innerHTML = head(`Task #${id}`) + errorBox(new Error('Task not found (it may have been purged)')); return null; }
+    /* internal: async's own target, or the system priority (the API
+       refuses to run their queries too) */
+    t.internal = t.priority === SYSTEM_PRIORITY || t.target === selfTarget;
     const b = [];
     if (can.operate()) {
       if (t.state !== 'FINISHED') {
@@ -2296,17 +2355,19 @@ async function pageTask(id) {
         b.push('<button data-a="fail">Mark failed</button>');
         b.push('<button class="danger" data-a="cancel">Cancel</button>');
       }
-      else if (!t.flow_id) b.push('<button data-a="restart">Restart</button>');
+      else if (!t.flow_id && !t.internal) b.push('<button data-a="restart">Restart</button>');
+      if (!t.internal && t.query) b.push('<button data-a="invoke">Run query as new task</button>');
     }
     const status = t.state === 'FINISHED' ? (t.finish_status || 'FINISHED') : t.state;
     app().innerHTML = head(`Task #${t.task_id}`, `${refreshToggle()}<span class="actions">${b.join('')}</span>`, '<a href="#/tasks">Tasks</a>') + `
       <div class="split">
         <div class="card"><h2>Task ${badge(status, t.state === 'FINISHED' && t.failed ? 'bad' : undefined)}</h2><dl class="kv">
-          <dt>Target</dt><dd>${esc(t.target)}</dd>
+          <dt>Target</dt><dd>${targetLink(t.target)}</dd>
           <dt>Concurrency pool</dt><dd>${esc(t.concurrency_pool)}</dd>
-          <dt>Priority</dt><dd>${esc(t.priority)}</dd>
+          <dt>Priority</dt><dd>${t.priority === SYSTEM_PRIORITY ? 'SYSTEM (-99): async housekeeping' : esc(t.priority)}</dd>
+          ${t.internal ? '<dt>Internal</dt><dd>yes: async\'s own work, not run from here</dd>' : ''}
           <dt>Source</dt><dd>${esc(t.source)}</dd>
-          ${t.flow_id ? `<dt>Flow</dt><dd><a href="#/runs/${t.flow_id}">run #${t.flow_id}</a>, node ${esc(t.node)}</dd>` : ''}
+          ${t.flow_id ? `<dt>Flow</dt><dd><a href="#/runs/${t.flow_id}?node=${encodeURIComponent(t.node)}">run #${t.flow_id}</a>, node <a href="${nodeHref(t.node)}">${esc(t.node)}</a></dd>` : ''}
           <dt>Entered</dt><dd>${esc(fmtTime(t.entered))}</dd>
           <dt>Started</dt><dd>${esc(fmtTime(t.consumed) || '-')}</dd>
           ${t.yielded ? `<dt>Yielded</dt><dd>${esc(fmtTime(t.yielded))}</dd>` : ''}
@@ -2333,6 +2394,11 @@ async function pageTask(id) {
           <div class="buttons"><button value="cancel" formnovalidate>Close</button><button class="${failed ? 'danger' : 'primary'}" value="ok">${failed ? 'Mark failed' : 'Mark finished'}</button></div>`,
         async fd => { await api.rpc('finish_tasks', { _task_ids: [Number(id)], _failed: failed, _message: fd.get('msg') || null }); toast('Done'); setTimeout(load, 800); });
       }
+      if (btn.dataset.a === 'invoke') confirmDialog('Run query as a new task',
+        `Push this task's query to <b>${esc(t.target)}</b> as a new task, in pool <b>${esc(t.concurrency_pool)}</b>?`
+        + (t.flow_id ? ' <br><br>It runs on its own: run #' + esc(t.flow_id) + ' doesn\'t track it, and the query still names this task.' : '')
+        + (t.asynchronous_finish ? ' <br><br>Its target finishes tasks by callback: the new task waits for one.' : ''),
+        'Run query', async () => { const nid = await api.rpc('invoke_task_query', { _task_id: Number(id) }); toast(`Pushed task #${nid}`); location.hash = `#/tasks/${nid}`; }, false);
       if (btn.dataset.a === 'restart') confirmDialog('Restart task', `Put task #${id} back on the queue?`, 'Restart',
         async () => { await api.rpc('restart_task', { _task_id: Number(id) }); toast('Restarted'); setTimeout(load, 800); }, false);
     });
@@ -2365,6 +2431,26 @@ function intervalSeconds(v) {
 /* counts the API stops at cap + 1 (queued tasks, read from an index):
  * show "10,000+" rather than a misleadingly exact number */
 const capped = (n, cap) => (n > cap ? `${cap.toLocaleString()}+` : n);
+
+/* set a pool's limit until the orchestrator restarts (or back to the
+ * configured one, or the default for a pool made on the fly) */
+function poolLimitDialog(p, after) {
+  let reset = false;
+  const form = modal(`<h3>Set limit: ${esc(p.concurrency_pool)}</h3>
+    <div class="muted">How many workers the pool may use, starting now, until the orchestrator restarts. Lowering it doesn't stop running tasks. ${p.configured === false
+            ? `The pool was made on the fly, with the default limit, ${esc(p.max_workers)}.`
+            : `The configured limit is ${esc(p.max_workers)}.`}</div>
+    <label class="field"><span>Workers</span><input name="n" type="number" min="0" required value="${esc(p.pool_limit ?? p.max_workers)}"></label>
+    <div class="form-error err-text"></div>
+    <div class="buttons"><button value="cancel" formnovalidate>Close</button>${p.limit_overridden ? `<button value="reset" formnovalidate data-reset>Use ${p.configured === false ? 'default' : 'configured'}</button>` : ''}<button class="primary" value="ok">Apply</button></div>`,
+  async fd => {
+    const n = await api.rpc('set_pool_limit', { _concurrency_pool: p.concurrency_pool, _max_workers: reset ? null : Number(fd.get('n')) });
+    toast(`${p.concurrency_pool}: limit ${n}${reset ? ` (${p.configured === false ? 'default' : 'configured'})` : ' until restart'}`);
+    after();
+  });
+  const rb = $('[data-reset]', form);
+  if (rb) rb.addEventListener('click', () => { reset = true; });
+}
 
 async function pageTargets() {
   /* fit layout: targets on top, pools | workers fill the rest; each panel
@@ -2408,7 +2494,7 @@ async function pageTargets() {
         t.tasks_entered_24h = a.tasks_entered_24h ?? (known ? 0 : '');
       }
       keepScroll('#targets', table(targets, [
-        { label: 'Target', render: r => `<b>${esc(r.target)}</b>${r.is_self_target ? ' <span class="muted">(internal)</span>' : r.is_builtin ? ' <span class="muted">(built-in)</span>' : ''}` },
+        { label: 'Target', render: r => `<a href="${targetHref(r.target)}"><b>${esc(r.target)}</b></a>${r.is_self_target ? ' <span class="muted">(internal)</span>' : r.is_builtin ? ' <span class="muted">(built-in)</span>' : ''}` },
         { label: 'Connection', cls: 'mono trunc', render: r => `<span title="${esc(r.connection_string)}">${esc(r.connection_string)}</span>` },
         { key: 'max_concurrency', label: 'Max', cls: 'num' },
         { key: 'active_workers', label: 'Active', cls: 'num' },
@@ -2428,36 +2514,19 @@ async function pageTargets() {
         toast(`${b.dataset.test}: ${r}`, r !== 'ok');
       });
       keepScroll('#pools', table(pools, [
-        { label: 'Pool', render: r => `${esc(r.concurrency_pool)}${r.is_target_pool ? ' <span class="muted">(target)</span>' : ''}`
+        { label: 'Pool', render: r => `${poolLink(r.concurrency_pool)}${r.is_target_pool ? ` <a class="muted" href="${targetHref(r.concurrency_pool)}">(target)</a>` : ''}`
           + (r.configured === false ? ' <span class="muted" title="made on the fly for its tasks (not configured); listed while it has work">(on the fly)</span>' : '') },
         { label: 'Usage', render: r => { const lim = r.pool_limit ?? r.max_workers;
           return `<div style="display:flex;gap:8px;align-items:center"><div class="bar-fill"><div style="width:${Math.min(100, 100 * r.workers / Math.max(1, lim))}%"></div></div>${r.workers}/${lim}${r.limit_overridden ? ` <span class="muted" title="set for now, until the orchestrator restarts">(set; ${r.configured === false ? 'default' : 'configured'} ${r.max_workers})</span>` : ''}</div>`; } },
         { label: 'Pending', cls: 'num', render: r => capped(r.pending_tasks, 10000) },
         { label: '', render: r => can.operate() ? `<button class="small" data-limit="${esc(r.concurrency_pool)}">Set limit</button>` : '' },
       ]));
-      $$('[data-limit]').forEach(b => b.onclick = () => {
-        const p = pools.find(x => x.concurrency_pool === b.dataset.limit);
-        let reset = false;
-        const form = modal(`<h3>Set limit: ${esc(p.concurrency_pool)}</h3>
-          <div class="muted">How many workers the pool may use, starting now, until the orchestrator restarts. Lowering it doesn't stop running tasks. ${p.configured === false
-            ? `The pool was made on the fly, with the default limit, ${esc(p.max_workers)}.`
-            : `The configured limit is ${esc(p.max_workers)}.`}</div>
-          <label class="field"><span>Workers</span><input name="n" type="number" min="0" required value="${esc(p.pool_limit ?? p.max_workers)}"></label>
-          <div class="form-error err-text"></div>
-          <div class="buttons"><button value="cancel" formnovalidate>Close</button>${p.limit_overridden ? `<button value="reset" formnovalidate data-reset>Use ${p.configured === false ? 'default' : 'configured'}</button>` : ''}<button class="primary" value="ok">Apply</button></div>`,
-          async fd => {
-            const n = await api.rpc('set_pool_limit', { _concurrency_pool: p.concurrency_pool, _max_workers: reset ? null : Number(fd.get('n')) });
-            toast(`${p.concurrency_pool}: limit ${n}${reset ? ' (configured)' : ' until restart'}`);
-            load();
-          });
-        const rb = $('[data-reset]', form);
-        if (rb) rb.addEventListener('click', () => { reset = true; });
-      });
+      $$('[data-limit]').forEach(b => b.onclick = () => poolLimitDialog(pools.find(x => x.concurrency_pool === b.dataset.limit), load));
       keepScroll('#workers', table(workers, [
         { key: 'slot', label: 'Slot', cls: 'num' },
-        { key: 'target', label: 'Target' },
+        { label: 'Target', render: r => targetLink(r.target) },
         { label: 'Task', render: r => r.task_id ? `<a href="#/tasks/${r.task_id}">${r.task_id}</a>` : '<span class="muted">idle</span>' },
-        { key: 'concurrency_pool', label: 'Pool' },
+        { label: 'Pool', render: r => poolLink(r.concurrency_pool) },
         { key: 'priority', label: 'Prio', cls: 'num' },
         { key: 'running_for_pretty', label: 'Running for' },
         { label: 'Query', cls: 'trunc mono', render: r => `<span title="${esc(r.query)}">${esc(r.query)}</span>` },
@@ -2664,12 +2733,346 @@ async function pageSettings() {
   $('#s-clear').onclick = async () => { settings.token = ''; $('#s-token').value = ''; await loadWho(); show(); };
 }
 
+/* ---------- nodes */
+
+/* A node's routines, picked as pgflow picks them (flow_routine_refs() in
+ * pgflow_api.sql): the node routine, unless the node is empty or runs a
+ * flow; the step routine, when the node has steps to call it with.  '' is
+ * pgflow's "no work here".
+ */
+function nodeRoutines(n) {
+  const node = n.empty || n.node_to_flow ? null : (n.node_routine ?? n.routine ?? n.node);
+  const step = n.step_routine != null || (n.node_routine != null && n.routine != null) || n.static_steps > 0
+    ? (n.step_routine ?? n.routine ?? n.node) : null;
+  return { node, step };
+}
+
+/* median and 90th percentile of a list of seconds, as "8.2s (90% within
+ * 14s)" */
+function typicalTime(secs) {
+  if (!secs.length) return '-';
+  const s = [...secs].sort((a, b) => a - b);
+  const at = p => s[Math.min(s.length - 1, Math.floor(p * s.length))];
+  const f = v => v < 60 ? `${v.toFixed(v < 10 ? 1 : 0)}s` : v < 3600 ? `${(v / 60).toFixed(1)}m` : `${(v / 3600).toFixed(1)}h`;
+  return s.length < 5 ? f(at(0.5)) : `${f(at(0.5))} (90% within ${f(at(0.9))})`;
+}
+
+/* A node: its configuration (the same in every flow it's in), its static
+ * steps, its routines, and how it did in its last runs.  Its tasks are on
+ * the run page, a run at a time (each run row opens the run with the node
+ * picked).
+ */
+const NODE_STEP_ROWS = 1000;
+
+async function pageNode(name, query) {
+  let rows, steps;
+  try {
+    [rows, steps] = await Promise.all([
+      api.get('flow_config_nodes', { node: 'eq.' + name, order: 'flow' }),
+      api.get('node_steps', { node: 'eq.' + name, limit: NODE_STEP_ROWS + 1 }),
+    ]);
+  } catch (e) { app().innerHTML = head(name) + errorBox(e); return; }
+  if (!rows.length) { app().innerHTML = head(name, '', '<a href="#/flows">Flows</a>') + errorBox(new Error('Node not found in any flow')); return; }
+  const n = rows[0];
+  const flows = rows.map(r => r.flow);
+  const r = nodeRoutines(n);
+  const flowLink = f => `<a href="#/flows/${encodeURIComponent(f)}">${esc(f)}</a>`;
+  const routineText = v => v === '' ? noRoutine(v === r.node ? 'the node' : 'its steps', n.static_steps) : `<span class="mono">${esc(v)}</span>`;
+
+  const options = [n.empty && 'empty', n.synchronous && 'synchronous', !n.all_steps_must_complete && 'steps may fail',
+    n.priority !== null && `priority ${n.priority}`, n.track_yielded && n.track_yielded !== 'steps' && `track yielded: ${n.track_yielded}`]
+    .filter(Boolean).map(esc).join(', ');
+  const timeouts = [n.node_timeout && `node ${n.node_timeout}`, n.step_timeout && `step ${n.step_timeout}`].filter(Boolean).map(esc).join(', ');
+  const shownSteps = steps.slice(0, NODE_STEP_ROWS);
+
+  /* fit layout: tiles on top; configuration over a recent runs / static
+     steps panel on the left, code down the right; long content scrolls
+     inside its own panel */
+  app().classList.add('fit');
+  app().innerHTML = head(name, refreshToggle(), `<a href="#/flows">Flows</a>${flows.length === 1 ? ` / ${flowLink(flows[0])}` : ''}`) + `
+    <div class="node-grid fit-body">
+      <div id="node-tiles" class="tiles fit-tiles"></div>
+      <div class="card fill node-cfg"><h2>Configuration</h2><div class="scroll"><dl class="kv">
+        <dt>Target</dt><dd>${n.target ? targetLink(n.target) : '<span class="muted">none: runs in the orchestrator\'s database</span>'}</dd>
+        <dt>${flows.length === 1 ? 'Flow' : 'Flows'}</dt><dd>${rows.map(x => flowLink(x.flow) + (x.terminate_on_failure ? ' <span class="muted">(a failure ends the run)</span>' : '')).join(', ')}</dd>
+        ${n.node_to_flow ? `<dt>Runs flow</dt><dd>${flowLink(n.node_to_flow)}</dd>` : ''}
+        ${n.steps_to_flow ? `<dt>Steps run flow</dt><dd>${flowLink(n.steps_to_flow)}</dd>` : ''}
+        ${r.node != null ? `<dt>Routine</dt><dd>${routineText(r.node)}</dd>` : ''}
+        ${r.step != null ? `<dt>Step routine</dt><dd>${routineText(r.step)}</dd>` : ''}
+        <dt>Static steps</dt><dd>${n.static_steps ? `<a href="#" id="to-steps">${n.static_steps}</a>` : '0'}</dd>
+        ${options ? `<dt>Options</dt><dd>${options}</dd>` : ''}
+        ${timeouts ? `<dt>Timeouts</dt><dd>${timeouts}</dd>` : ''}
+      </dl></div></div>
+      <div class="card fill node-tabs" id="steps"><h2><span class="tabs">
+          <button data-tab="runs" class="on" title="a run opens with this node picked, showing its tasks">Recent runs<span class="n" id="n-runs"></span></button>
+          <button data-tab="steps">Static steps<span class="n">${n.static_steps}${steps.length > NODE_STEP_ROWS ? ` (first ${NODE_STEP_ROWS.toLocaleString()})` : ''}</span></button></span></h2>
+        <div id="node-runs" class="scroll nowrap"></div>
+        <div id="node-steps" class="scroll" hidden>${table(shownSteps, [
+          { label: '#', cls: 'num', render: s => String(shownSteps.indexOf(s) + 1) },
+          { label: 'Arguments', cls: 'mono', render: s => esc(JSON.stringify(s.arguments)) },
+        ], { empty: 'No static steps: the node runs its routine once.' })}</div></div>
+      <div class="card fill node-code"><h2>Code<span class="grow"></span><select id="code-sel" aria-label="Routine to show" hidden></select></h2>
+        <div id="code-meta" class="muted code-meta"></div><pre id="code-src" class="code-src"></pre></div>
+    </div>`;
+  bindRefreshToggle();
+  const showTab = tab => {
+    $$('.node-tabs .tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    $('#node-runs').hidden = tab !== 'runs';
+    $('#node-steps').hidden = tab !== 'steps';
+  };
+  $$('.node-tabs .tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+  if ($('#to-steps')) $('#to-steps').onclick = ev => { ev.preventDefault(); showTab('steps'); };
+
+  /* code: the node routine first, unless there is none (or it's ''), then
+   * the step routine */
+  const code = [r.node && { role: 'node routine', routine: r.node }, r.step && { role: 'step routine', routine: r.step }].filter(Boolean);
+  const showCode = i => {
+    const c = code[i];
+    if (!c) { $('#code-meta').textContent = n.node_to_flow ? 'The node runs a flow; it has no routine of its own.' : 'No routine: the node runs nothing itself.'; return; }
+    $('#code-sel').value = String(i);
+    $('#code-meta').textContent = c.role;
+    if (c.src === undefined) {
+      c.src = '-- loading…';
+      api.rpcGet('routine_source', { _flow: flows[0], _routine: c.routine })
+        .then(x => {
+          c.src = x.source || codeNotFound({ routine: c.routine, ...x });
+          if (x.found_on && x.found_on !== 'orchestrator') c.meta = ` · source from target ${x.found_on}`;
+        })
+        .catch(e => { c.src = `-- ${e.message}`; })
+        .finally(() => { if ($('#code-sel') && $('#code-sel').value === String(i)) showCode(i); });
+    }
+    $('#code-meta').textContent = c.role + (c.meta || '');
+    $('#code-src').innerHTML = highlightSql(c.src);
+  };
+  $('#code-sel').innerHTML = code.map((c, i) => `<option value="${i}">${esc(c.role)}: ${esc(c.routine)}</option>`).join('');
+  $('#code-sel').hidden = code.length < 2;
+  $('#code-sel').onchange = () => showCode(Number($('#code-sel').value));
+  showCode(0);
+
+  const loadRuns = async () => {
+    let runs;
+    try { runs = await api.rpcGet('node_runs', { _node: name, _limit: 20 }); } catch (e) { $('#node-runs').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; return; }
+    const done = runs.filter(x => x.status === 'Finished').length;
+    const failed = runs.filter(x => x.status === 'Failed').length;
+    const secs = runs.filter(x => x.started && x.finished).map(x => (new Date(x.finished) - new Date(x.started)) / 1000);
+    const tiles = [
+      ['Target', n.target ? targetLink(n.target) : '<span class="muted">none</span>'],
+      [flows.length === 1 ? 'Flow' : 'Flows', flows.length === 1 ? flowLink(flows[0]) : String(flows.length)],
+      [`Last ${runs.length} runs`, runs.length ? `${done} ok${failed ? ` · <span class="err-text">${failed} failed</span>` : ''}` : '<span class="muted">never run</span>'],
+      ['Typical run time', esc(typicalTime(secs))],
+    ];
+    $('#n-runs').textContent = runs.length;
+    $('#node-tiles').innerHTML = tiles.map(([l, v]) => `<div class="tile"><div class="label">${esc(l)}</div><div class="value small">${v}</div></div>`).join('');
+    const top = $('#node-runs').scrollTop;
+    $('#node-runs').innerHTML = table(runs, [
+      { label: 'Run', render: x => `<a href="#/runs/${x.flow_id}?node=${encodeURIComponent(name)}">#${x.flow_id}</a>` },
+      ...(flows.length > 1 ? [{ key: 'flow', label: 'Flow' }] : []),
+      { label: 'Node status', render: x => badge(x.status) },
+      { label: 'Run status', render: x => badge(x.run_status) },
+      { label: 'Steps', render: x => x.steps ? `${x.steps_finished}/${x.steps}${x.steps_failed ? ` <span class="err-text">${x.steps_failed} failed</span>` : ''}` : '<span class="muted">-</span>' },
+      { label: 'Started', render: x => timeCell(x.started) },
+      { key: 'run_time', label: 'Run time' },
+    ], { onRow: true, empty: 'Not run yet.' });
+    $('#node-runs').scrollTop = top;
+    bindRows($('#node-runs'), runs, x => { location.hash = `#/runs/${x.flow_id}?node=${encodeURIComponent(name)}`; });
+  };
+  await loadRuns();
+  if (new URLSearchParams(query).has('steps')) { showTab('steps'); $('#steps').scrollIntoView({ block: 'nearest' }); }
+  every(3000, loadRuns);
+}
+
+/* ---------- a target */
+
+/* A target: its configuration, its pool, the flow nodes that run on it, and
+ * what its workers are running now.  Its task history is on Tasks, filtered
+ * to it (linked).
+ */
+async function pageTarget(name) {
+  /* fit layout: tiles on top; configuration over flow nodes | running now */
+  app().classList.add('fit');
+  app().innerHTML = head(name, `${refreshToggle()}<span class="actions">${can.admin() ? '<button id="test">Test connection</button>' : ''}</span>`,
+    '<a href="#/targets">Targets &amp; pools</a>') + `
+    <div class="tg-grid fit-body">
+      <div id="t-tiles" class="tiles fit-tiles"></div>
+      <div class="card fill tg-cfg"><h2>Configuration</h2><div id="t-cfg" class="scroll"></div></div>
+      <div class="card fill tg-nodes"><h2>Flow nodes on this target<span class="n muted" id="t-nn"></span></h2><div id="t-nodes" class="scroll capped"></div></div>
+      <div class="card fill tg-run"><h2>Running now<span class="grow"></span>
+        <a href="#/tasks?target=${encodeURIComponent(name)}">all tasks</a>
+        <a href="#/tasks?target=${encodeURIComponent(name)}&amp;failed=1">failed tasks</a></h2>
+        <div id="t-workers" class="scroll nowrap"></div></div>
+    </div>`;
+  bindRefreshToggle();
+  if ($('#test')) $('#test').onclick = async () => {
+    $('#test').disabled = true;
+    const r = await act(() => api.rpc('test_target', { _target: name })).finally(() => { $('#test').disabled = false; });
+    toast(`${name}: ${r}`, r !== 'ok');
+  };
+
+  /* nodes change rarely: once */
+  api.get('flow_config_nodes', { target: 'eq.' + name, select: 'flow,node', order: 'node,flow' }).then(nodes => {
+    $('#t-nn').textContent = nodes.length ? ` ${nodes.length}` : '';
+    $('#t-nodes').innerHTML = table(nodes, [
+      { label: 'Node', render: x => `<a href="${nodeHref(x.node)}">${esc(x.node)}</a>` },
+      { label: 'Flow', render: x => `<a href="#/flows/${encodeURIComponent(x.flow)}">${esc(x.flow)}</a>` },
+    ], { empty: 'No flow node runs here.' });
+  }).catch(e => { $('#t-nodes').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; });
+
+  /* tasks entered: the heavier query, once a minute, not waited for */
+  let activity = null, activityAt = 0;
+  const loadActivity = () => {
+    if (Date.now() - activityAt < 60000) return;
+    activityAt = Date.now();
+    api.get('target_activity', { target: 'eq.' + name })
+      .then(rows => { activity = rows[0] || { tasks_entered_1h: 0, tasks_entered_24h: 0 }; load(); })
+      .catch(() => { /* keep the last counts */ });
+  };
+  const load = async () => {
+    try {
+      const [targets, pools, workers] = await Promise.all([
+        api.get('targets', { target: 'eq.' + name }),
+        api.get('concurrency_pools', { concurrency_pool: 'eq.' + name }),
+        api.get('workers', { target: 'eq.' + name, task_id: 'not.is.null', order: 'slot' }),
+      ]);
+      const t = targets[0];
+      if (!t) { $('#t-cfg').innerHTML = errorBox(new Error('Target not found')); return; }
+      loadActivity();
+      const p = pools[0];
+      const lim = p ? (p.pool_limit ?? p.max_workers) : t.max_concurrency;
+      const tiles = [
+        ['Workers', `${p ? p.workers : workers.length} / ${lim}`],
+        ['Pending', capped(t.tasks_pending, 10000)],
+        ['Running', t.tasks_running], ['Yielded', t.tasks_yielded],
+        ['Entered 1h', activity ? Number(activity.tasks_entered_1h).toLocaleString() : '…'],
+        ['Entered 24h', activity ? Number(activity.tasks_entered_24h).toLocaleString() : '…'],
+      ];
+      $('#t-tiles').innerHTML = tiles.map(([l, v]) => `<div class="tile"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div></div>`).join('');
+      $('#t-cfg').innerHTML = `<dl class="kv">
+        ${t.is_self_target ? '<dt>Kind</dt><dd>internal: async plumbing, such as delivering finish events</dd>' : t.is_builtin ? '<dt>Kind</dt><dd>built-in: tasks pushed to the orchestrator\'s own database</dd>' : ''}
+        <dt>Connection</dt><dd class="mono">${esc(t.connection_string)}</dd>
+        <dt>Max concurrency</dt><dd>${esc(t.max_concurrency)}</dd>
+        <dt>Pool limit</dt><dd>${p ? `${esc(lim)} <span class="muted">(${poolLink(name)})</span>${p.limit_overridden ? ` <span class="muted">(set until the orchestrator restarts; configured ${esc(p.max_workers)})</span>` : ''}` : esc(t.max_concurrency)}</dd>
+        <dt>Asynchronous finish</dt><dd>${t.asynchronous_finish ? 'yes: tasks finish by callback' : 'no'}</dd>
+        <dt>Default timeout</dt><dd>${esc(t.default_timeout || '-')}</dd>
+        <dt>Track yielded</dt><dd>${t.concurrency_track_yielded ? 'yes: yielded tasks hold a worker slot' : 'no'}</dd>
+      </dl>`;
+      const top = $('#t-workers').scrollTop;
+      $('#t-workers').innerHTML = table(workers, [
+        { key: 'slot', label: 'Slot', cls: 'num' },
+        { label: 'Task', render: x => `<a href="#/tasks/${x.task_id}">${x.task_id}</a>` },
+        { key: 'concurrency_pool', label: 'Pool' },
+        { key: 'priority', label: 'Prio', cls: 'num' },
+        { key: 'running_for_pretty', label: 'Running for' },
+        { label: 'Query', cls: 'trunc mono', render: x => `<span title="${esc(x.query)}">${esc(x.query)}</span>` },
+      ], { empty: 'Nothing running on this target.' });
+      $('#t-workers').scrollTop = top;
+    } catch (e) { $('#t-cfg').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
+  };
+  await load();
+  every(2000, load);
+}
+
+/* ---------- a concurrency pool */
+
+/* A pool: its limit (and where it comes from), what's running in it, and
+ * what waits for it, next to run first.  Pools made on the fly (one per
+ * customer, say, from a flow's concurrency group routine) are listed only
+ * while they have work.
+ */
+const POOL_WAITING_ROWS = 50;
+
+async function pagePool(name) {
+  /* fit layout: tiles on top; running over waiting, each scrolling inside */
+  app().classList.add('fit');
+  app().innerHTML = head(name, `${refreshToggle()}<span id="pool-tags" class="actions pool-tags"></span><span class="actions">${can.operate() ? '<button id="limit" hidden>Set limit</button>' : ''}</span>`,
+    '<a href="#/targets">Targets &amp; pools</a>') + `
+    <div class="pl-grid fit-body">
+      <div><div id="p-tiles" class="tiles fit-tiles"></div><div id="p-about" class="muted" style="margin-top:8px"></div></div>
+      <div class="card fill"><h2>Running<span class="n muted" id="p-nrun"></span></h2><div id="p-running" class="scroll nowrap"></div></div>
+      <div class="card fill"><h2>Waiting, next to run first<span class="n muted" id="p-nwait"></span></h2><div id="p-waiting" class="scroll nowrap"></div></div>
+    </div>`;
+  bindRefreshToggle();
+
+  let pool = null;
+  if ($('#limit')) $('#limit').onclick = () => { if (pool) poolLimitDialog(pool, load); };
+  const flowCell = x => x.flow_id ? `<a href="#/runs/${x.flow_id}?node=${encodeURIComponent(x.node || '')}">#${x.flow_id}</a> <span class="muted">${esc(x.node || '')}</span>` : '';
+  const queryCell = x => `<span title="${esc(x.query)}">${esc(x.query)}</span>`;
+  const since = ts => ts ? esc(ago(ts).replace(' ago', '')) : '';
+
+  const load = async () => {
+    try {
+      const [pools, tasks] = await Promise.all([
+        api.get('concurrency_pools', { concurrency_pool: 'eq.' + name }),
+        api.rpcGet('pool_tasks', { _pool: name, _limit: POOL_WAITING_ROWS }),
+      ]);
+      pool = pools[0] || null;
+      if (!pool) {
+        $('#p-tiles').innerHTML = '';
+        $('#pool-tags').innerHTML = '';
+        $('#p-about').innerHTML = 'This pool has no work now. Pools made on the fly are listed only while they have work.';
+        $('#p-running').innerHTML = $('#p-waiting').innerHTML = '<div class="empty">Nothing.</div>';
+        if ($('#limit')) $('#limit').hidden = true;
+        return;
+      }
+      if ($('#limit')) $('#limit').hidden = false;
+      const running = tasks.filter(x => x.kind === 'running');
+      const waiting = tasks.filter(x => x.kind === 'waiting');
+      const lim = pool.pool_limit ?? pool.max_workers;
+      const atLimit = pool.pending_tasks > 0 && pool.workers >= lim;
+      const targets = [...new Set(tasks.map(x => x.target))];
+      if (pool.is_target_pool && !targets.includes(name)) targets.unshift(name);
+
+      $('#pool-tags').innerHTML = (pool.is_target_pool ? `<span class="muted">pool of target ${targetLink(name)}</span>`
+        : pool.configured === false ? '<span class="muted">made on the fly</span>' : '<span class="muted">configured</span>')
+        + (atLimit ? badge('at its limit', 'warn') : '');
+      const pct = Math.min(100, 100 * pool.workers / Math.max(1, lim));
+      const tiles = [
+        ['Workers', `${pool.workers} / ${esc(lim)}<div class="bar-fill" style="margin-top:6px"><div style="width:${pct}%"></div></div>`],
+        ['Waiting', esc(capped(pool.pending_tasks, 10000))],
+        ['Next in line waited', waiting.length ? since(waiting[0].entered) : '-'],
+        [targets.length === 1 ? 'Target' : 'Targets', targets.length ? targets.map(targetLink).join(', ') : '<span class="muted">-</span>'],
+      ];
+      $('#p-tiles').innerHTML = tiles.map(([l, v]) => `<div class="tile"><div class="label">${esc(l)}</div><div class="value small">${v}</div></div>`).join('');
+
+      /* where the limit comes from; for a pool made on the fly, what made it */
+      const source = pool.limit_overridden
+        ? `set until the orchestrator restarts (${pool.configured === false ? 'the default' : 'configured'} is ${esc(pool.max_workers)})`
+        : pool.configured === false ? 'the default, default_concurrency_pool_workers' : 'configured';
+      const makers = [...new Map(tasks.filter(x => x.concurrency_group_routine).map(x => [x.flow, x.concurrency_group_routine])).entries()];
+      $('#p-about').innerHTML = `Limit ${esc(lim)}: ${source}.`
+        + (pool.configured === false && !pool.is_target_pool && makers.length
+          ? ` Made by ${makers.map(([f, r]) => `<span class="mono">${esc(r)}</span>, the concurrency group routine of <a href="#/flows/${encodeURIComponent(f)}">${esc(f)}</a>`).join('; ')}.` : '');
+
+      $('#p-nrun').textContent = running.length ? ` ${running.length}` : '';
+      const tops = [$('#p-running').scrollTop, $('#p-waiting').scrollTop];
+      $('#p-running').innerHTML = table(running, [
+        { label: 'Task', render: x => `<a href="#/tasks/${x.task_id}">${x.task_id}</a>` },
+        { label: 'Target', render: x => targetLink(x.target) },
+        { label: 'Flow', render: flowCell },
+        { label: 'Running for', render: x => since(x.consumed) },
+        { label: 'Query', cls: 'trunc mono', render: queryCell },
+      ], { empty: 'Nothing running in this pool.' });
+      $('#p-nwait').textContent = waiting.length ? ` ${capped(pool.pending_tasks, 10000)}${pool.pending_tasks > waiting.length ? `, first ${waiting.length} shown` : ''}` : '';
+      $('#p-waiting').innerHTML = table(waiting, [
+        { label: 'Task', render: x => `<a href="#/tasks/${x.task_id}">${x.task_id}</a>` },
+        { label: 'Prio', cls: 'num', render: prioCell },
+        { label: 'Target', render: x => targetLink(x.target) },
+        { label: 'Flow', render: flowCell },
+        { label: 'Waiting', render: x => since(x.entered) },
+        { label: 'Query', cls: 'trunc mono', render: queryCell },
+      ], { empty: 'Nothing waiting for this pool.' });
+      [$('#p-running').scrollTop, $('#p-waiting').scrollTop] = tops;
+    } catch (e) { $('#p-about').innerHTML = `<span class="err-text">${esc(e.message)}</span>`; }
+  };
+  await load();
+  every(2000, load);
+}
+
 /* ---------------------------------------------------------------- router */
 
 const routes = [
   [/^#\/dashboard$/, () => pageDashboard(), 'dashboard'],
   [/^#\/runs(?:\?(.*))?$/, m => pageRuns(m[1] || ''), 'runs'],
-  [/^#\/runs\/(\d+)$/, m => pageRun(Number(m[1])), 'runs'],
+  [/^#\/runs\/(\d+)(?:\?node=([^&]*))?$/, m => pageRun(Number(m[1]), m[2] ? decodeURIComponent(m[2]) : null), 'runs'],
   [/^#\/flows$/, () => pageFlows(), 'flows'],
   [/^#\/flows-new$/, () => pageFlowEdit(null), 'flows'],
   [/^#\/flows\/([^/]+)\/edit$/, m => pageFlowEdit(decodeURIComponent(m[1])), 'flows'],
@@ -2677,6 +3080,9 @@ const routes = [
   [/^#\/tasks(?:\?(.*))?$/, m => pageTasks(m[1] || ''), 'tasks'],
   [/^#\/tasks\/(\d+)$/, m => pageTask(Number(m[1])), 'tasks'],
   [/^#\/targets$/, () => pageTargets(), 'targets'],
+  [/^#\/targets\/([^/?]+)$/, m => pageTarget(decodeURIComponent(m[1])), 'targets'],
+  [/^#\/pools\/([^/?]+)$/, m => pagePool(decodeURIComponent(m[1])), 'targets'],
+  [/^#\/nodes\/([^/?]+)(?:\?(.*))?$/, m => pageNode(decodeURIComponent(m[1]), m[2] || ''), 'flows'],
   [/^#\/config$/, () => pageConfig(), 'targets'],
   [/^#\/server-settings$/, () => pageServerSettings(), 'server-settings'],
   [/^#\/log$/, () => pageLog(), 'log'],

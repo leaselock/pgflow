@@ -124,6 +124,17 @@ main { flex: 1; min-width: 0; padding: 20px 28px 60px; }
 .tile .label { color: var(--text-2); font-size: 12px; }
 .tile .value { font-size: 24px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
 .tile .value.bad { color: var(--bad); }
+/* a tile whose value is a name or a short phrase */
+.tile .value.small { font-size: 15px; font-weight: 600; margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* flow page: the last run, next to Run */
+/* a long list in a page that scrolls: it scrolls inside its card */
+.scroll.capped { max-height: 420px; overflow: auto; }
+
+/* pool page: what kind of pool, and whether it's at its limit */
+.pool-tags { align-items: center; font-size: 13px; }
+
+.last-run { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13px; margin-right: 4px; }
 
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
 dl.kv dt { color: var(--text-2); }
@@ -363,6 +374,37 @@ pre.code-src { max-height: 560px; white-space: pre; word-break: normal; tab-size
   main.fit .tp-grid .card h2 { margin-bottom: 8px; }
   main.fit .tp-wide { grid-column: 1 / -1; }
 }
+@media (min-width: 1000px) and (min-height: 560px) {
+  /* node, target and pool pages: tiles across the top, panels below */
+  main.fit .fit-tiles { grid-column: 1 / -1; margin: 0; }
+  main.fit .scroll.capped { max-height: none; }
+
+  /* node: configuration over runs / steps tabs | code down the right */
+  main.fit .node-grid {
+    display: grid; gap: 14px; height: 100%;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto fit-content(40%) minmax(0, 1fr);
+  }
+  main.fit .node-code { grid-column: 2; grid-row: 2 / span 2; }
+  main.fit .node-code > .code-meta { flex: none; }
+  main.fit .node-code pre.code-src { flex: 1; min-height: 0; max-height: none; }
+
+  /* target: configuration over flow nodes | running now */
+  main.fit .tg-grid {
+    display: grid; gap: 14px; height: 100%;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-rows: auto fit-content(50%) minmax(0, 1fr);
+  }
+  main.fit .tg-run { grid-column: 2; grid-row: 2 / span 2; }
+
+  /* pool: running over waiting */
+  main.fit .pl-grid {
+    display: grid; gap: 14px; height: 100%;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto fit-content(35%) minmax(0, 1fr);
+  }
+}
+
 /* settings page */
 .settings-card { max-width: 900px; }
 .settings-card dl.kv { gap: 6px 24px; }
