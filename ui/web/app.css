@@ -408,6 +408,15 @@ pre.code-src { max-height: 560px; white-space: pre; word-break: normal; tab-size
   }
 }
 
+/* the draggable divider between a fit page's two columns (columnSplitter) */
+.vsplit { display: none; }
+@media (min-width: 1000px) and (min-height: 560px) {
+  main.fit .flow-grid, main.fit .node-grid { position: relative; }
+  main.fit .vsplit { display: block; position: absolute; bottom: 0; width: 12px; margin-left: -6px; cursor: col-resize; z-index: 5; touch-action: none; }
+  main.fit .vsplit::after { content: ""; position: absolute; left: 5px; top: 0; bottom: 0; width: 2px; border-radius: 1px; }
+  main.fit .vsplit:hover::after, main.fit .vsplit.dragging::after { background: var(--accent); }
+}
+
 /* settings page */
 .settings-card { max-width: 900px; }
 .settings-card dl.kv { gap: 6px 24px; }

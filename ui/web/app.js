@@ -232,6 +232,63 @@ function onResize(fn, ms = 150) {
   state.cleanup.push(() => { clearTimeout(t); window.removeEventListener('resize', h); });
 }
 
+/* A draggable divider between the two columns of a fit page's grid: the
+ * left column takes 15% to 85% of the width; double-click goes back to the
+ * page's own split.  Kept per page (localStorage key).  Only shown in the fit
+ * layout (app.css); onMove follows each move (to refit a graph, say).
+ */
+const SPLIT_MIN = 0.15, SPLIT_MAX = 0.85;
+
+function columnSplitter(grid, key, onMove = () => {}) {
+  const bar = document.createElement('div');
+  bar.className = 'vsplit';
+  bar.title = 'drag to resize; double-click to reset';
+  grid.appendChild(bar);
+  const apply = f => {
+    grid.style.gridTemplateColumns = f == null ? '' : `minmax(0, ${f}fr) minmax(0, ${1 - f}fr)`;
+  };
+  /* the bar sits in the gap between the columns */
+  const place = () => {
+    const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').map(parseFloat);
+    const gap = parseFloat(getComputedStyle(grid).columnGap) || 0;
+    if (cols.length >= 2) bar.style.left = `${cols[0] + gap / 2}px`;
+    /* below a row of tiles across the top, if there is one */
+    const tiles = $('.fit-tiles', grid);
+    bar.style.top = tiles ? `${tiles.offsetHeight + (parseFloat(getComputedStyle(grid).rowGap) || 0)}px` : '0';
+  };
+  let saved = null;
+  try { saved = Number(localStorage.getItem(key)) || null; } catch { /* none */ }
+  if (saved) apply(Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, saved)));
+  /* and when the tiles fill in (they set where the bar starts) */
+  const ro = new ResizeObserver(place);
+  ro.observe(grid);
+  if ($('.fit-tiles', grid)) ro.observe($('.fit-tiles', grid));
+
+  let f = saved;
+  bar.addEventListener('pointerdown', ev => {
+    ev.preventDefault();
+    bar.setPointerCapture(ev.pointerId);
+    bar.classList.add('dragging');
+    const move = e => {
+      const r = grid.getBoundingClientRect();
+      f = Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, (e.clientX - r.left) / r.width));
+      apply(f); place(); onMove();
+    };
+    const up = () => {
+      bar.classList.remove('dragging');
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('pointerup', up);
+      if (f != null) try { localStorage.setItem(key, f.toFixed(3)); } catch { /* not kept */ }
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('pointerup', up);
+  });
+  bar.addEventListener('dblclick', () => {
+    f = null; apply(null); place(); onMove();
+    try { localStorage.removeItem(key); } catch { /* none */ }
+  });
+}
+
 function refreshToggle() {
   return `<label class="refresh"><input type="checkbox" id="autorefresh" ${state.autoRefresh ? 'checked' : ''}> auto refresh</label>`;
 }
@@ -2067,6 +2124,7 @@ async function pageFlow(name) {
   $('#expand').onclick = async () => { expand = !expand; expandFlows.set(expand); await setExpand(); draw(true); };
   await setExpand();
   $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
+  columnSplitter($('.flow-grid'), 'pgflow.split.flow', () => applyView($('#graph')));
   draw();
 
   const nodes = await nodesP;
@@ -2868,6 +2926,7 @@ async function pageNode(name, query) {
         <div id="code-meta" class="muted code-meta"></div><pre id="code-src" class="code-src"></pre></div>
     </div>`;
   bindRefreshToggle();
+  columnSplitter($('.node-grid'), 'pgflow.split.node');
   const showTab = tab => {
     $$('.node-tabs .tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
     $('#node-runs').hidden = tab !== 'runs';
