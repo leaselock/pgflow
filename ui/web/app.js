@@ -396,7 +396,9 @@ function stepBar(progress) {
 const START_ID = '<start>', END_ID = '<end>';
 const isTerminal = id => id === START_ID || id === END_ID;
 
-/* nodes: [{node, target, status?, lines: [], progress?}]
+/* nodes: [{node, target, status?, lines: [], progress?, runsFlow?}]
+ * runsFlow: the flow a node runs (node_to_flow): drawn with a double border
+ * and a ⊞ marker (a collapsed sub-process, as in BPMN), and opened on click
  * edges: [{parent, child, continue_on_failure}]
  * start: label lines for the start node (the flow, the run)
  */
@@ -419,9 +421,18 @@ function buildDot(nodes, edges, { rankdir = 'TB', selected, start = [] } = {}) {
     /* a yielded node is waiting for an external finish (a callback),
      * holding no worker: dashed */
     const style = st === 'Running Async' ? 'ROUNDED,DASHED' : 'ROUNDED';
-    const tip = n.node + (n.status ? ' - ' + (st === 'Running Async' ? 'waiting for a callback (yielded)' : n.status) : '');
-    out.push(`  ${dq(n.node)} [tooltip=${dq(tip)} label=<<TABLE BORDER="${pen}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="5" COLOR="${border}" BGCOLOR="${fill}" STYLE="${style}">`
-      + `<TR><TD><B><FONT COLOR="#191919">${hl(n.node)}</FONT></B></TD></TR>${bar}${rows}</TABLE>>];`);
+    const waitTip = n.runsFlow ? `running flow ${n.runsFlow}` : 'waiting for a callback (yielded)';
+    let tip = n.node + (n.status ? ' - ' + (st === 'Running Async' ? waitTip : n.status) : '');
+    if (n.runsFlow) tip += ` (runs flow ${n.runsFlow}: click to open)`;
+    const marker = n.runsFlow
+      ? `<TR><TD><FONT POINT-SIZE="11" COLOR="${border}">⊞</FONT> <FONT POINT-SIZE="9" COLOR="#3c4148">${hl(n.runsFlow)}</FONT></TD></TR>` : '';
+    const inner = `<TABLE BORDER="${pen}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="5" COLOR="${border}" BGCOLOR="${fill}" STYLE="${style}">`
+      + `<TR><TD><B><FONT COLOR="#191919">${hl(n.node)}</FONT></B></TD></TR>${bar}${rows}${marker}</TABLE>`;
+    /* a flow node: the same box inside a second border */
+    const label = n.runsFlow
+      ? `<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" COLOR="${border}" STYLE="${style}"><TR><TD>${inner}</TD></TR></TABLE>`
+      : inner;
+    out.push(`  ${dq(n.node)} [tooltip=${dq(tip)} label=<${label}>];`);
   }
   /* on a run, an edge shows how far the run got: coloured by its parent's
    * outcome once the parent is done, faint while the parent is still pending
@@ -684,6 +695,7 @@ function graphLegend(run = true) {
   const label = { 'Running Async': 'Waiting (yielded)' };
   return `<div class="legend">${items.map(s =>
     `<span><i style="background:${NODE_FILL[s]};border-color:${NODE_BORDER[s]}${s === 'Running Async' ? ';border-style:dashed' : ''}"></i>${label[s] || s}</span>`).join('')}
+    <span><i style="background:#fff;border-color:#8a9099;outline:1px solid #8a9099;outline-offset:1px"></i>flow node (click to open)</span>
     <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5"></line></svg>stop on failure</span>
     <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5" stroke-dasharray="4 3"></line></svg>continue on failure</span></div>`;
 }
@@ -1208,6 +1220,12 @@ async function pageRun(id) {
   $$('.tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
   /* picking a node (graph or table) shows that node's tasks */
   const selectNode = node => { view.selected = node; showTab('tasks'); load(true); };
+  /* graph click: a flow node opens its child run, once there is one */
+  const clickNode = node => {
+    const n = nodesCache.find(x => x.node === node);
+    if (n && n.child_flow_id) { location.hash = `#/runs/${n.child_flow_id}`; return; }
+    selectNode(node);
+  };
 
   $('#orient').onclick = () => {
     view.rankdir = LAYOUT_NEXT[view.rankdir] || 'auto';
@@ -1243,7 +1261,7 @@ async function pageRun(id) {
     const dot = buildDot(gnodes, deps, { ...ends, rankdir: dir, selected: view.selected });
     if (force || dot !== lastGraphKey) {
       lastGraphKey = dot;
-      await renderGraph(container, dot, selectNode, { resetView });
+      await renderGraph(container, dot, clickNode, { resetView });
     } else {
       applyView(container);
     }
@@ -1355,7 +1373,18 @@ async function pageRun(id) {
       $('#children').innerHTML = children.length ? `<h2 style="margin-top:12px">Child flows (${children.length})</h2>` +
         children.map(c => `<a href="#/runs/${c.flow_id}">#${c.flow_id}</a> ${badge(c.status)}`).join(' ') : '';
 
-      const gnodes = nodes.map(n => ({
+      const gnodes = nodes.map(n => n.node_to_flow ? {
+        /* runs a flow: progress is the child run's nodes */
+        node: n.node, status: n.status, runsFlow: n.node_to_flow,
+        progress: n.child_flow_id ? {
+          finished: n.child_finished, failed: n.child_failed,
+          running: n.child_running, yielded: n.child_yielded,
+          pending: n.child_nodes - n.child_finished - n.child_failed - n.child_running - n.child_yielded,
+        } : null,
+        lines: [n.target,
+          n.child_flow_id ? `run #${n.child_flow_id}: ${n.child_finished}/${n.child_nodes} nodes done${n.child_failed ? `, ${n.child_failed} failed` : ''}` : null,
+          n.run_time || null],
+      } : ({
         node: n.node, status: n.status,
         /* steps_yielded (absent on older libraries) is the part of steps_running waiting
          * for a callback */
@@ -1462,6 +1491,7 @@ function configGraphData(cfg) {
       n.steps && n.steps.length ? `${n.steps.length} static step(s)` : null,
       n.steps_to_flow ? `steps -> flow ${n.steps_to_flow}` : null,
       n.empty ? 'empty node' : null],
+    runsFlow: n.node_to_flow || undefined,
   }));
   const edges = [];
   for (const n of cfg.nodes || []) {
@@ -1653,7 +1683,12 @@ async function pageFlow(name) {
   let rankdir = localStorage.getItem('pgflow.rankdir') === 'LR' ? 'LR' : 'TB';
   let selected = null;
   const g = configGraphData(cfg);
-  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(g.nodes, g.edges, { rankdir, selected, start: [name] }), n => { selected = n; draw(); highlight(); }, { resetView });
+  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(g.nodes, g.edges, { rankdir, selected, start: [name] }), n => {
+    /* a flow node opens the flow it runs */
+    const cn = (cfg.nodes || []).find(x => x.node === n);
+    if (cn && cn.node_to_flow) { location.hash = `#/flows/${encodeURIComponent(cn.node_to_flow)}`; return; }
+    selected = n; draw(); highlight();
+  }, { resetView });
   $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
   draw();
 
@@ -1668,7 +1703,7 @@ async function pageFlow(name) {
     { label: 'Routine', cls: 'mono', render: r => { if (r.empty) return ''; const s = r.node_routine ?? r.routine ?? r.node; return s === '' ? noRoutine('the node', r.static_steps) : codeLink(s, r.node, 'node'); } },
     { label: 'Step routine', cls: 'mono', render: r => { const s = r.step_routine ?? (r.static_steps ? (r.routine ?? r.node) : null); return s === '' ? noRoutine('its steps') : s ? codeLink(s, r.node, 'step') : ''; } },
     { key: 'static_steps', label: 'Static steps', cls: 'num' },
-    { label: 'Options', render: r => [r.empty && 'empty', r.synchronous && 'synchronous', !r.all_steps_must_complete && 'steps may fail', r.steps_to_flow && `steps→${r.steps_to_flow}`, r.priority !== null && `priority ${r.priority}`, r.track_yielded && r.track_yielded !== 'steps' && `track yielded: ${r.track_yielded}`].filter(Boolean).map(esc).join(', ') },
+    { label: 'Options', render: r => [r.empty && 'empty', r.synchronous && 'synchronous', !r.all_steps_must_complete && 'steps may fail', r.steps_to_flow && `steps→${r.steps_to_flow}`, r.node_to_flow && `runs flow ${r.node_to_flow}`, r.priority !== null && `priority ${r.priority}`, r.track_yielded && r.track_yielded !== 'steps' && `track yielded: ${r.track_yielded}`].filter(Boolean).map(esc).join(', ') },
     { label: 'Timeouts', render: r => [r.node_timeout && `node ${r.node_timeout}`, r.step_timeout && `step ${r.step_timeout}`].filter(Boolean).map(esc).join(', ') },
   ], { rowKey: 'node' });
   $$('[data-code]', $('#nodes')).forEach(a => a.onclick = ev => {
@@ -1775,6 +1810,7 @@ async function pageFlowEdit(name) {
           <li><code>steps</code> - static step argument objects, e.g. <code>[{"id": 1}]</code></li>
           <li><code>all_steps_must_complete</code> (default true), <code>empty</code>, <code>synchronous</code></li>
           <li><code>steps_to_flow</code> - each step spawns a run of this flow</li>
+          <li><code>node_to_flow</code> - the node runs this flow with its own arguments, and fails if that run does not succeed (no routine or steps; the target must finish asynchronously)</li>
           <li><code>priority</code>, <code>node_timeout</code>, <code>step_timeout</code> (intervals, e.g. "30 minutes")</li>
           <li><code>track_yielded</code> - which yielded (async) tasks count against concurrency: <code>steps</code> (default), <code>node</code>, <code>all</code>, <code>none</code>, <code>target</code></li>
           </ul>

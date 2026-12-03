@@ -2511,8 +2511,13 @@ $$ LANGUAGE plpgsql;
  *                           +-> fetch_fx_rates ..> fx_fallback -> convert_amounts -+
  *                           +-> sync_crm -> crm_dashboard
  *
- *   reconcile -> publish -+..> notify -------------------------+-> close_period
- *                         +-> archive (6 steps) -> verify_archive +
+ *   reconcile -> publish -+..> notify -+-> [close_period]
+ *                         +------------+
+ *
+ *   [close_period] is a flow node: it runs demo.showcase_close, with the
+ *   showcase's own arguments, and finishes when that run does:
+ *     archive (6 steps) -> verify_archive -+-> close_books
+ *     snapshot_ledgers --------------------+
  *
  * Waiting: enrich_geo's steps and score_risk run on DEMO_ASYNC: their tasks
  * return at once and then wait, holding no worker, until the simulated
@@ -2525,8 +2530,10 @@ $$ LANGUAGE plpgsql;
  *     and the path carries on
  *   - sync_crm fails; crm_dashboard is cancelled with it (DOA), but nothing
  *     else depends on them, so the rest of the run completes
- * A failed node marks the run Failed, even when the tree recovered from it;
- * {"failures": false} gives a clean run.  fail_pct adds random failures.
+ * A run succeeds when every path into its end finished, so the recovered FX
+ * failure doesn't count, but the cancelled crm_dashboard does: the run ends
+ * Failed.  {"failures": false} gives a clean run.  fail_pct adds random
+ * failures.
  */
 CREATE OR REPLACE PROCEDURE demo.sc_work(_args flow.callback_arguments_t) AS
 $$
@@ -2548,6 +2555,8 @@ BEGIN
     RAISE EXCEPTION '%', CASE _args.node
       WHEN 'demo.sc_fetch_fx_rates' THEN 'demo: FX rate service unavailable (simulated)'
       WHEN 'demo.sc_sync_crm' THEN 'demo: CRM API rejected the batch (simulated)'
+      WHEN 'demo.nt_check_schema' THEN 'demo: unexpected column in the regional extract (simulated)'
+      WHEN 'demo.nt_fetch_partner' THEN 'demo: partner SFTP server refused the connection (simulated)'
       ELSE 'demo: simulated failure'
     END;
   END IF;
@@ -2581,12 +2590,12 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE PROCEDURE demo.configure_showcase() AS
-$cfg$
-BEGIN
-  PERFORM flow.configure_flow('demo.showcase', $j$
-  {
-    "argument_schema": {
+/* the showcase's argument schema: demo.showcase_close, which the showcase
+ * runs as a flow node, gets the showcase's arguments, so it takes the same */
+CREATE OR REPLACE FUNCTION demo.showcase_schema() RETURNS JSONB AS
+$$
+  SELECT $j$
+    {
       "type": "object",
       "description": "a nightly ETL shaped flow to watch in the console",
       "properties": {
@@ -2600,7 +2609,33 @@ BEGIN
       },
       "x-order": ["sleep_ms", "jitter", "failures", "fail_pct"],
       "additionalProperties": false
-    },
+    }$j$::JSONB;
+$$ LANGUAGE SQL IMMUTABLE;
+
+CREATE OR REPLACE PROCEDURE demo.configure_showcase() AS
+$cfg$
+BEGIN
+  /* the period close, as a flow of its own: the showcase runs it as a node */
+  PERFORM flow.configure_flow('demo.showcase_close',
+    jsonb_build_object('argument_schema', demo.showcase_schema()
+      || '{"description": "the showcase period close: runs as demo.showcase''s close_period node"}')
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.sc_archive", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.sc_work",
+       "steps": [{"month": 1}, {"month": 2}, {"month": 3}, {"month": 4}, {"month": 5}, {"month": 6}]},
+      {"node": "demo.sc_snapshot_ledgers", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.sc_verify_archive", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_archive"}]},
+      {"node": "demo.sc_close_books", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_verify_archive"}, {"parent": "demo.sc_snapshot_ledgers"}]}
+    ]
+  }$j$::JSONB);
+
+  PERFORM flow.configure_flow('demo.showcase',
+    jsonb_build_object('argument_schema', demo.showcase_schema())
+    || $j$
+  {
     "nodes": [
       {"node": "demo.sc_extract_customers", "target": "SELF", "routine": "demo.sc_work"},
       {"node": "demo.sc_extract_orders", "target": "SELF", "routine": "demo.sc_work"},
@@ -2643,15 +2678,118 @@ BEGIN
        "dependencies": [{"parent": "demo.sc_reconcile"}]},
       {"node": "demo.sc_notify", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_publish", "continue_on_failure": true}]},
-      {"node": "demo.sc_archive", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.sc_work",
-       "steps": [{"month": 1}, {"month": 2}, {"month": 3}, {"month": 4}, {"month": 5}, {"month": 6}],
-       "dependencies": [{"parent": "demo.sc_publish"}]},
-      {"node": "demo.sc_verify_archive", "target": "SELF", "routine": "demo.sc_work",
-       "dependencies": [{"parent": "demo.sc_archive"}]},
-      {"node": "demo.sc_close_period", "target": "SELF", "routine": "demo.sc_work",
-       "dependencies": [{"parent": "demo.sc_verify_archive"}, {"parent": "demo.sc_notify"}]}
+      {"node": "demo.sc_close_period", "target": "DEMO_ASYNC", "node_to_flow": "demo.showcase_close",
+       "dependencies": [{"parent": "demo.sc_publish"}, {"parent": "demo.sc_notify"}]}
     ]
-  }$j$);
+  }$j$::JSONB);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+/* --- nested ---------------------------------------------------------------
+ * Flow nodes (node_to_flow), two levels deep.  A flow node runs another flow
+ * with its own arguments and finishes when that run does: failed if the run
+ * did not succeed, i.e. if any path into its end did not finish.
+ *
+ *   prepare -+-> [load_east] -+-> combine -> publish
+ *            +-> [load_west] -+
+ *            +-> [partner_feed] ..> partner_fallback
+ *
+ *   [load_east], [load_west] run demo.nested_region:
+ *     extract -> [quality] -> load
+ *   [quality] runs demo.nested_quality:
+ *     check_counts -------------------------+-> summarize
+ *     check_schema ..> quarantine_columns --+
+ *   [partner_feed] runs demo.nested_partner:
+ *     fetch_partner -> parse_partner
+ *
+ * With failures on (the default): check_schema fails in every quality run,
+ * but quarantine_columns recovers it (continue_on_failure), so the quality
+ * and region runs still succeed.  fetch_partner fails and parse_partner is
+ * cancelled with it, so the partner run fails, and with it the partner_feed
+ * node; partner_fallback recovers that one level up.  Every path into the
+ * top run's end finishes: it succeeds, with failures inside.
+ */
+CREATE OR REPLACE FUNCTION demo.nested_schema(_description TEXT) RETURNS JSONB AS
+$$
+  SELECT jsonb_build_object('description', _description) || $j$
+    {
+      "type": "object",
+      "properties": {
+        "sleep_ms": {"type": "number", "minimum": 0, "maximum": 60000, "default": 1500,
+                     "description": "average time each node and step takes (ms)"},
+        "jitter": {"type": "boolean", "default": true, "description": "randomize it between 0 and 2x"},
+        "failures": {"type": "boolean", "default": true,
+                     "description": "simulate the built-in failures: a schema check in every quality run (recovered there) and the partner fetch (recovered one level up)"},
+        "fail_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0,
+                     "description": "chance any other unit of work fails (%)"}
+      },
+      "x-order": ["sleep_ms", "jitter", "failures", "fail_pct"],
+      "additionalProperties": false
+    }$j$::JSONB;
+$$ LANGUAGE SQL IMMUTABLE;
+
+CREATE OR REPLACE PROCEDURE demo.configure_nested() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.nested_quality', jsonb_build_object(
+    'argument_schema', demo.nested_schema('data quality checks: runs inside demo.nested_region'))
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.nt_check_counts", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.nt_check_schema", "target": "SELF", "routine": "demo.sc_flaky"},
+      {"node": "demo.nt_quarantine_columns", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.nt_check_schema", "continue_on_failure": true}]},
+      {"node": "demo.nt_summarize", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.nt_check_counts"}, {"parent": "demo.nt_quarantine_columns"}]}
+    ]
+  }$j$::JSONB);
+
+  PERFORM flow.configure_flow('demo.nested_region', jsonb_build_object(
+    'argument_schema', demo.nested_schema('loads one region: runs inside demo.nested'))
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.nt_extract", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.nt_quality", "target": "DEMO_ASYNC", "node_to_flow": "demo.nested_quality",
+       "dependencies": [{"parent": "demo.nt_extract"}]},
+      {"node": "demo.nt_load", "target": "DEMO_WIDE", "empty": true, "step_routine": "demo.sc_work",
+       "steps": [{"part": 1}, {"part": 2}, {"part": 3}, {"part": 4}],
+       "dependencies": [{"parent": "demo.nt_quality"}]}
+    ]
+  }$j$::JSONB);
+
+  PERFORM flow.configure_flow('demo.nested_partner', jsonb_build_object(
+    'argument_schema', demo.nested_schema('a partner data feed: runs inside demo.nested'))
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.nt_fetch_partner", "target": "SELF", "routine": "demo.sc_flaky"},
+      {"node": "demo.nt_parse_partner", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.nt_fetch_partner"}]}
+    ]
+  }$j$::JSONB);
+
+  PERFORM flow.configure_flow('demo.nested', jsonb_build_object(
+    'argument_schema', demo.nested_schema('flow nodes, two levels deep: click one to open its run'))
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.nt_prepare", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.nt_load_east", "target": "DEMO_ASYNC", "node_to_flow": "demo.nested_region",
+       "dependencies": [{"parent": "demo.nt_prepare"}]},
+      {"node": "demo.nt_load_west", "target": "DEMO_ASYNC", "node_to_flow": "demo.nested_region",
+       "dependencies": [{"parent": "demo.nt_prepare"}]},
+      {"node": "demo.nt_partner_feed", "target": "DEMO_ASYNC", "node_to_flow": "demo.nested_partner",
+       "dependencies": [{"parent": "demo.nt_prepare"}]},
+      {"node": "demo.nt_partner_fallback", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.nt_partner_feed", "continue_on_failure": true}]},
+      {"node": "demo.nt_combine", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.nt_load_east"}, {"parent": "demo.nt_load_west"}]},
+      {"node": "demo.nt_publish", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.nt_combine"}]}
+    ]
+  }$j$::JSONB);
 END;
 $cfg$ LANGUAGE plpgsql;
 
@@ -2873,8 +3011,23 @@ DELETE FROM demo.catalog WHERE flow NOT LIKE 'demo.%';
 INSERT INTO demo.catalog(flow, category, description, example_arguments, failure_arguments)
 VALUES
   ('demo.showcase', 'basics',
-   'nightly ETL shaped flow to watch: 4 parallel extracts, 5 branches after validation (fact steps, callbacks that yield, a failure recovered by a fallback, a failure that ends its branch), reconcile, publish, archive, close',
+   'nightly ETL shaped flow to watch: 4 parallel extracts, 5 branches after validation (fact steps, callbacks that yield, a failure recovered by a fallback, a failure that ends its branch), reconcile, publish, and a period close that runs as a flow node',
    '{"sleep_ms": 2500}', '{"sleep_ms": 2500, "fail_pct": 10}'),
+  ('demo.showcase_close', 'basics',
+   'the showcase period close (archive, verify, snapshot, close books): demo.showcase runs it as its close_period flow node',
+   '{"sleep_ms": 2500}', '{"sleep_ms": 2500, "fail_pct": 10}'),
+  ('demo.nested', 'basics',
+   'flow nodes two levels deep: two regions and a partner feed run as flows of their own; failures recovered inside a child run, and a failed child run recovered one level up',
+   '{"sleep_ms": 1500}', '{"sleep_ms": 1500, "fail_pct": 10}'),
+  ('demo.nested_region', 'basics',
+   'loads one region (extract, a quality check flow node, load): demo.nested runs it twice',
+   '{"sleep_ms": 1500}', '{"sleep_ms": 1500, "fail_pct": 10}'),
+  ('demo.nested_quality', 'basics',
+   'data quality checks with a failure recovered by quarantine: runs inside demo.nested_region',
+   '{"sleep_ms": 1500}', '{"sleep_ms": 1500, "fail_pct": 10}'),
+  ('demo.nested_partner', 'basics',
+   'a partner feed that fails by default: demo.nested runs it and recovers',
+   '{"sleep_ms": 1500}', '{"failures": false, "sleep_ms": 1500}'),
   ('demo.pipeline', 'basics',
    'extract -> 6 parallel transform steps -> load -> report',
    '{}', '{"fail_part": 3}'),
@@ -2972,6 +3125,7 @@ BEGIN
 
   CALL demo.configure_pipeline();
   CALL demo.configure_showcase();
+  CALL demo.configure_nested();
   CALL demo.configure_stress_step_fanout();
   CALL demo.configure_stress_dag_wide();
   CALL demo.configure_stress_dag_deep();

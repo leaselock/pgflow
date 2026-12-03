@@ -52,6 +52,46 @@ BEGIN
 END;
 $upgrade$;
 
+/* ---- upgrade/3.0.sql ---- */
+/* flow 3.0
+ *   - flow.node.node_to_flow: a node that runs a flow as its child
+ *   - flow.flow.succeeded: whether a processed run succeeded (every leaf
+ *     node finished)
+ *
+ * Skips itself on a fresh install (flow_server.sql and flow.sql create the
+ * latest schema) and on installs already at 3.0 or later.  Plain DDL/DML
+ * only: this runs before flow.sql, so library functions may be old versions.
+ */
+DO
+$upgrade$
+DECLARE
+  _major INT;
+BEGIN
+  IF to_regclass('flow.arguments') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  SELECT split_part(version, '.', 1)::INT INTO _major FROM flow.control;
+
+  IF COALESCE(_major, 1) >= 3
+  THEN
+    RETURN;
+  END IF;
+
+  RAISE NOTICE 'flow: upgrading to 3.0';
+
+  /* server installs only */
+  IF to_regclass('flow.flow_configuration') IS NOT NULL
+  THEN
+    ALTER TABLE flow.node ADD COLUMN IF NOT EXISTS node_to_flow TEXT;
+    ALTER TABLE flow.flow ADD COLUMN IF NOT EXISTS succeeded BOOL;
+  END IF;
+
+  UPDATE flow.control SET version = '3.0';
+END;
+$upgrade$;
+
 /* Implements client side interfaces and and stanard structures for flow 
  * library. 
 */
@@ -65,7 +105,7 @@ $upgrade$;
 DO
 $version_check$
 DECLARE
-  _major INT := 2;
+  _major INT := 3;
   _installed TEXT := '1.0';  /* 1.0 installs have no flow.control */
 BEGIN
   IF to_regclass('flow.arguments') IS NULL
@@ -435,14 +475,12 @@ BEGIN
     AND processed IS NULL
     AND priority != _priority;
 
-  /* adjust child flow */  
-  UPDATE flow.v_flow_task t SET priority = _priority 
+  /* adjust child flows, and theirs: a child flow can run flows too */
+  PERFORM flow.set_priority(f.flow_id, _priority)
   FROM flow.flow f
   WHERE
     f.parent_flow_id = _flow_id
-    AND t.flow_id = f.flow_id
-    AND t.processed IS NULL
-    AND t.priority != _priority;    
+    AND f.processed IS NULL;    
 END;
 $$ LANGUAGE PLPGSQL;
 
@@ -605,6 +643,65 @@ CREATE OR REPLACE PROCEDURE flow.no_op(
 $$
 BEGIN
   NULL;
+END;
+$$ LANGUAGE PLPGSQL;
+
+/* callback for a node configured with 'node_to_flow': runs that flow as a
+ * child of this node, with the node's own flow arguments.  The node's target
+ * finishes asynchronously, so the node waits (yielded) until the child flow
+ * is processed; flow.finish_parent() then finishes it, failed if the child
+ * did not succeed.
+ */
+CREATE OR REPLACE PROCEDURE flow.run_node_flow(
+  _args flow.callback_arguments_t) AS
+$$
+BEGIN
+  PERFORM flow.create_node_flow(
+    _args.flow_id,
+    _args.node,
+    _args.flow_arguments,
+    _args.task_id);
+END;
+$$ LANGUAGE PLPGSQL;
+
+/* creates the child flow of a 'node_to_flow' node: looks the child flow up
+ * in the node's configuration, which lives on the orchestrator.
+ */
+CREATE OR REPLACE FUNCTION flow.create_node_flow(
+  _flow_id BIGINT,
+  _node TEXT,
+  _arguments JSONB,
+  _task_id BIGINT,
+  flow_id OUT BIGINT) RETURNS BIGINT AS
+$$
+DECLARE
+  _child TEXT;
+BEGIN
+  IF (SELECT client_only FROM async.client_control)
+  THEN
+    SELECT INTO flow_id * FROM dblink(
+      async.server(),
+      format(
+        'SELECT * FROM flow.create_node_flow(%s, %s, %s, %s)',
+        _flow_id,
+        quote_literal(_node),
+        quote_nullable(_arguments),
+        _task_id))
+      AS R(V BIGINT);
+    RETURN;
+  END IF;
+
+  SELECT node_to_flow INTO _child FROM flow.node WHERE node = _node;
+
+  IF _child IS NULL
+  THEN
+    RAISE EXCEPTION 'node % is not configured with node_to_flow', _node;
+  END IF;
+
+  flow_id := flow.create_flow(
+    _child,
+    COALESCE(_arguments, '{}'),
+    _parent_task_id := _task_id);
 END;
 $$ LANGUAGE PLPGSQL;
 
@@ -1140,4 +1237,4 @@ $$ LANGUAGE PLPGSQL STABLE;
 /* the installed version: keep this the last statement in the file.
  * dist/build.sh reads the version from this line.
  */
-UPDATE flow.control SET version = '2.2';
+UPDATE flow.control SET version = '3.0';

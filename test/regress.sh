@@ -14,7 +14,7 @@
 #              check over dblink
 #   schema     the argument schema validator (test/json_schema.sql)
 #   flows      demo flows end to end on the console stack's database
-#              (needs a running orchestrator), argument validation
+#              (needs a running orchestrator), flow nodes, argument validation
 #   access     console access with and without a token for each
 #              PGFLOW_ANON_ACCESS value (recreates the PostgREST container,
 #              then puts it back the way .env has it)
@@ -258,7 +258,8 @@ if wants flows; then
       'demo.stress_queue|{"tasks": 5000, "consumers": 2, "mode": "ack"}' \
       'demo.stress_queue|{"tasks": 5000, "consumers": 2, "mode": "fetch"}' \
       'demo.stress_subflows|{"children": 20}' \
-      'demo.best_effort_fanout|{"partners": 20}'
+      'demo.best_effort_fanout|{"partners": 20}' \
+      'demo.nested|{"sleep_ms": 0, "failures": false}'
     do
       flow=${spec%%|*}; args=${spec#*|}
       id=$(q "$PGFLOW_DB" "SELECT flow.create_flow('$flow', '$args')" 2>&1)
@@ -271,6 +272,23 @@ if wants flows; then
       done
       check "$flow $args finishes (#$id)" "t|0|" "$r"
     done
+    # flow nodes (node_to_flow): with its built-in failures, demo.nested's
+    # partner run fails, its node fails and is recovered one level up, and
+    # every other child run recovers inside: the top run succeeds
+    id=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.nested', '{\"sleep_ms\": 0}')" 2>&1)
+    r=""
+    for i in $(seq 1 240); do
+      r=$(q "$PGFLOW_DB" "SELECT processed IS NOT NULL, succeeded, count_failed_nodes FROM flow.flow WHERE flow_id = $id")
+      case "$r" in t*) break;; esac
+      sleep 0.5
+    done
+    check "demo.nested with failures succeeds, one flow node failed (#$id)" "t|t|1" "$r"
+    check "demo.nested child runs: 5, one did not succeed" "5|1" "$(q "$PGFLOW_DB" "
+      WITH RECURSIVE c AS (
+        SELECT flow_id, succeeded FROM flow.flow WHERE parent_flow_id = $id
+        UNION ALL
+        SELECT f.flow_id, f.succeeded FROM flow.flow f JOIN c ON f.parent_flow_id = c.flow_id)
+      SELECT count(*) || '|' || count(*) FILTER (WHERE NOT succeeded) FROM c")"
     out=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.stress_queue', '{\"tasks\": 0, \"bogus\": 1}')" 2>&1)
     check "invalid arguments are rejected" "1" "$(echo "$out" | grep -c 'Invalid arguments for flow demo.stress_queue')"
     check "the pool tracker is back to zero" "0" \

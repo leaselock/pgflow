@@ -59,6 +59,14 @@ with `flow.create_flow()` creates a *flow instance* with its own `flow_id` and
 JSON arguments. The same flow can run many times, concurrently if the work
 allows.
 
+A run **succeeds** when its imaginary *end* node could run. *End* depends on
+every leaf node (a node nothing else in the run depends on), without
+`continue_on_failure`. So a run succeeds when every leaf finished. A failure
+that a `continue_on_failure` child recovered from isn't a leaf, so it doesn't
+count. A cancelled run doesn't succeed. When a run is processed, the result is
+stored in `flow.flow.succeeded`, and the web console shows the run as Finished,
+Failed or Cancelled from it.
+
 ### Node
 
 A node is a dependency organized step in a flow. By default, the node's name
@@ -130,6 +138,46 @@ completes when the child flow completes. A node can push the steps dynamically
 `asynchronous_finish` set and the node must be `"synchronous": true`, so that
 the steps wait for their child flows while the node routine itself completes
 normally.
+
+### Flow nodes
+
+A node with `"node_to_flow": "child_flow"` runs `child_flow` as a child of the
+node, with the node's own flow arguments, and finishes when that run is
+processed. If the child run [did not succeed](#flow), the node fails, and the
+parent flow's dependencies take it from there, `continue_on_failure` included.
+The node stands in for the child run's *end*. This keeps large graphs
+manageable: a part of the graph becomes a flow of its own, configured,
+watched and run on its own, and its internal failures stay inside it unless
+they reach its end.
+
+```json
+{"node": "finance.close_period", "target": "CORE_ASYNC", "node_to_flow": "finance.period_close",
+ "dependencies": [{"parent": "finance.publish"}]}
+```
+
+* **The node does nothing but run its flow.** It has no routine, steps,
+  `steps_to_flow`, `empty` or `synchronous`. The library calls
+  `flow.run_node_flow` for it.
+* **The target must have `asynchronous_finish`.** The node's task creates the
+  child run and waits for it, yielded and holding no worker. `track_yielded`
+  defaults to counting steps only, so the waiting node doesn't use a slot of
+  its target's concurrency.
+* **The child flow's argument schema must accept the parent's arguments.**
+  They are passed through unchanged. If the child's schema rejects them, the
+  node fails as it starts, with `Invalid arguments for flow child_flow`.
+* **Flows can't run themselves.** `configure_flow` rejects a configuration in
+  which a flow reaches itself through `node_to_flow` or `steps_to_flow`,
+  directly or through other flows. A child flow that isn't configured yet is
+  allowed: flows can be configured in any order.
+* **Timeouts and cancels reach the child.** A node that times out or is
+  cancelled cancels its child run (so does a step that started a child run).
+  Cancelling a child run fails its node. Cancelling the parent run cancels its
+  child runs, and theirs. `flow.set_priority` also reaches every level.
+
+Compared with `steps_to_flow`: the steps variant runs many child flows from
+one node, one per step (a large list of simple work), and a step always
+finishes when its child run does, whether or not the run succeeded.
+`node_to_flow` runs one child flow and passes its outcome on.
 
 ### Empty nodes
 
@@ -415,6 +463,7 @@ flow.configure_flow(_flow_name TEXT, _configuration JSONB, _append BOOL DEFAULT 
 | `empty` | false | don't run a node routine; the node is just its steps, or a join point |
 | `all_steps_must_complete` | true | when a step fails, fail the node and cancel the remaining steps; if false, the node succeeds regardless |
 | `steps_to_flow` | — | each step runs this flow as a child flow ([sub-flows](#sub-flows)) |
+| `node_to_flow` | — | the node runs this flow, with its own arguments, and fails if that run does not succeed ([flow nodes](#flow-nodes)) |
 | `synchronous` | false | treat the node task as synchronous even on an `asynchronous_finish` target (steps still use the target's mode) |
 | `priority` | 0 | task priority, lower first (−99…99 when set at run time) |
 | `node_timeout` / `step_timeout` | target / async default | maximum run time |
@@ -614,6 +663,9 @@ in client databases.
 
 `create_flow` was called `run_flow` in older versions of this README.
 
+`flow.flow_succeeded(_flow_id) RETURNS BOOL` (server) applies the
+[success rule](#flow) to a processed run; `flow.flow.succeeded` stores it.
+
 ## Monitoring
 
 `flow_ui.sql` provides:
@@ -663,13 +715,13 @@ orchestrator. Access is role based: viewer, operator or admin.
 
 ## Demo flows
 
-`ui/sql/demo_flows.sql` installs 23 example flows (the Docker stack loads them
+`ui/sql/demo_flows.sql` installs 28 example flows (the Docker stack loads them
 by default). There are stress tests for both libraries: 10k-task fan-outs,
 wide and deep DAGs, sub-flow fan-out, pool contention and async callbacks.
 There are also common orchestration patterns: nightly ETL with a data-quality
 gate, ordered materialized-view refreshes, partition maintenance, chunked
 backfills, per-tenant sub-flows, sensors, timeouts with cleanup and
-best-effort fan-out. `SELECT * FROM demo.catalog` lists them with their
+best-effort fan-out, and flow nodes nested two levels deep (`demo.nested`). `SELECT * FROM demo.catalog` lists them with their
 arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) describes each one.
 
 ## Known limitations

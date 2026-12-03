@@ -674,6 +674,12 @@ CREATE OR REPLACE VIEW pgflow_api.flow_runs AS
     f.flow,
     CASE
       WHEN f.processed IS NULL THEN 'Running'
+      /* flow 3.0+: a run succeeded if every leaf node finished (a failure
+       * recovered by continue_on_failure does not count); one that did not
+       * is Failed, or Cancelled if nothing in it failed */
+      WHEN f.succeeded THEN 'Finished'
+      WHEN f.succeeded IS NOT NULL AND COALESCE(f.count_failed_nodes, 0) > 0 THEN 'Failed'
+      WHEN f.succeeded IS NOT NULL THEN 'Cancelled'
       WHEN COALESCE(f.count_failed_nodes, (x.i->>'count_failed_nodes')::BIGINT) > 0 THEN 'Failed'
       WHEN COALESCE(f.count_finished_nodes, (x.i->>'count_finished_nodes')::BIGINT)
         >= COALESCE(f.count_nodes, (x.i->>'count_nodes')::BIGINT) THEN 'Finished'
@@ -690,7 +696,8 @@ CREATE OR REPLACE VIEW pgflow_api.flow_runs AS
     f.parent_flow_id,
     f.parent_task_id,
     f.only_these_nodes,
-    f.force_priority
+    f.force_priority,
+    f.succeeded
   FROM flow.flow f
   /* a scalar subquery, not a LATERAL join: the planner turns that into a
    * plain join and aggregates every run before filtering.  This runs once
@@ -723,8 +730,42 @@ CREATE OR REPLACE VIEW pgflow_api.flow_run_nodes AS
     s.run_time,
     s.changed,
     s.in_progress,
-    s.steps_yielded
-  FROM flow.v_flow_node_status s;
+    s.steps_yielded,
+    n.node_to_flow,
+    c.child_flow_id,
+    c.child_nodes,
+    c.child_finished,
+    c.child_failed,
+    c.child_running,
+    c.child_yielded
+  FROM flow.v_flow_node_status s
+  JOIN flow.node n USING (node)
+  /* a node that runs a flow (node_to_flow): its latest child run, and how
+   * far that run got, for the node's progress bar */
+  LEFT JOIN LATERAL
+  (
+    SELECT
+      cf.flow_id AS child_flow_id,
+      (SELECT count(*) FROM flow.flow_node fn WHERE fn.flow = cf.flow) AS child_nodes,
+      count(*) FILTER (WHERE cs.status = 'Finished') AS child_finished,
+      count(*) FILTER (WHERE cs.status IN ('Failed', 'Cancelled')) AS child_failed,
+      count(*) FILTER (WHERE cs.status IN ('Running', 'Running Steps')) AS child_running,
+      count(*) FILTER (WHERE cs.status = 'Running Async') AS child_yielded
+    FROM
+    (
+      SELECT f.flow_id, f.flow
+      FROM flow.v_flow_task t
+      JOIN flow.flow f ON f.parent_task_id = t.task_id
+      WHERE
+        t.flow_id = s.flow_id
+        AND t.node = s.node
+        AND t.is_node
+      ORDER BY f.flow_id DESC
+      LIMIT 1
+    ) cf
+    LEFT JOIN flow.v_flow_node_status cs ON cs.flow_id = cf.flow_id
+    GROUP BY cf.flow_id, cf.flow
+  ) c ON n.node_to_flow IS NOT NULL;
 
 CREATE OR REPLACE VIEW pgflow_api.flow_run_dependencies AS
   SELECT flow_id::BIGINT AS flow_id, parent, child, continue_on_failure
@@ -780,7 +821,8 @@ CREATE OR REPLACE VIEW pgflow_api.flow_config_nodes AS
     n.step_timeout::TEXT AS step_timeout,
     n.track_yielded,
     fn.terminate_on_failure,
-    (SELECT count(*) FROM flow.step s WHERE s.node = n.node) AS static_steps
+    (SELECT count(*) FROM flow.step s WHERE s.node = n.node) AS static_steps,
+    n.node_to_flow
   FROM flow.flow_node fn
   JOIN flow.node n USING (node);
 
@@ -942,8 +984,11 @@ $$
   FROM flow.flow_node fn
   JOIN flow.node n USING (node)
   CROSS JOIN LATERAL (VALUES
-    (CASE WHEN NOT n.empty THEN COALESCE(n.node_routine, n.routine, n.node) END,
-      'node routine', n.node),
+    (CASE
+      /* a flow node runs its flow through the library's routine */
+      WHEN n.node_to_flow IS NOT NULL THEN 'flow.run_node_flow'
+      WHEN NOT n.empty THEN COALESCE(n.node_routine, n.routine, n.node)
+    END, 'node routine', n.node),
     (CASE
       WHEN n.step_routine IS NOT NULL
         OR (n.node_routine IS NOT NULL AND n.routine IS NOT NULL)

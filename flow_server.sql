@@ -95,7 +95,14 @@ CREATE TABLE flow.node
    * 'target' will fall back to track_concurrency_yielded on async.target
    */
   track_yielded TEXT DEFAULT 'steps' CHECK (track_yielded IN (
-    'node', 'steps', 'all', 'none', 'target'))
+    'node', 'steps', 'all', 'none', 'target')),
+
+  /* If not null, the node runs this flow, with its own flow arguments, as a
+   * child flow and finishes when it does: failed if the child flow did not
+   * succeed (see flow.flow_succeeded()).  The node has no routine or steps,
+   * and its target must finish asynchronously.
+   */
+  node_to_flow TEXT
 
 );
 
@@ -186,7 +193,13 @@ CREATE TABLE flow.flow
   first_error TEXT,
 
   /* tasks run at this priority. overrides node priority if not null */
-  force_priority INT
+  force_priority INT,
+
+  /* set when processed: true if the run's imaginary 'end' node could run,
+   * i.e. every leaf node (no children in the run) finished.  See
+   * flow.flow_succeeded().
+   */
+  succeeded BOOL
   
 );
 
@@ -268,16 +281,35 @@ BEGIN
     RETURN new;
   END IF;
 
-  PERFORM async.finish(
-    array[new.parent_task_id],
-    'FINISHED'::async.finish_status_t, /* flows do not carry error state up to parent steps */
-    format('via finishing of flow %s', new.flow_id))
-  FROM async.task t
-  WHERE 
-    task_id = new.parent_task_id
-    AND processed IS NULL;
+  new.succeeded := flow.flow_succeeded(new.flow_id);
 
   SELECT INTO s * FROM flow.v_flow_status_internal WHERE flow_id = new.flow_id;
+
+  /* The parent stands in for the child flow's 'end'.  A node parent
+   * ('node_to_flow') fails if the child flow did not succeed, so the parent
+   * flow's own dependencies (continue_on_failure and all) take it from there.
+   * A step parent ('steps_to_flow') always finishes: the steps variant does
+   * not carry error state up (yet).
+   *
+   * The message must start with 'via finishing of flow': see
+   * flow.cancel_child_flows().
+   */
+  PERFORM async.finish(
+    array[new.parent_task_id],
+    CASE WHEN t.is_node AND NOT new.succeeded
+      THEN 'FAILED'
+      ELSE 'FINISHED'
+    END::async.finish_status_t,
+    CASE WHEN t.is_node AND NOT new.succeeded
+      THEN format('via finishing of flow %s: it did not succeed%s',
+        new.flow_id,
+        COALESCE(' (' || s.first_error || ')', ''))
+      ELSE format('via finishing of flow %s', new.flow_id)
+    END)
+  FROM flow.v_flow_task t
+  WHERE
+    task_id = new.parent_task_id
+    AND processed IS NULL;
 
   new.count_nodes = s.count_nodes;
   new.count_finished_nodes = s.count_finished_nodes;
@@ -295,6 +327,36 @@ CREATE OR REPLACE TRIGGER on_flow_update
     new.processed IS NOT NULL
   )  
   EXECUTE PROCEDURE flow.finish_parent();
+
+
+/* A task that started child flows ('node_to_flow' or 'steps_to_flow') and
+ * ended without finishing, for example on a timeout or a cancel, cancels
+ * those flows, so they do not keep running with no one to report to.  Not
+ * when the task was finished by its child flow (flow.finish_parent()): that
+ * flow is the one being processed.
+ */
+CREATE OR REPLACE FUNCTION flow.cancel_child_flows() RETURNS TRIGGER AS
+$$
+BEGIN
+  PERFORM flow.cancel(f.flow_id)
+  FROM flow.flow f
+  WHERE
+    f.parent_task_id = new.task_id
+    AND f.processed IS NULL;
+
+  RETURN new;
+END;
+$$ LANGUAGE PLPGSQL;
+
+CREATE OR REPLACE TRIGGER on_flow_parent_task_complete
+  AFTER INSERT OR UPDATE ON async.task
+  FOR EACH ROW WHEN (
+    new.processed IS NOT NULL
+    AND new.finish_status IS DISTINCT FROM 'FINISHED'
+    AND (new.task_data->>'flow_id') IS NOT NULL
+    AND NOT COALESCE(new.processing_error, '') LIKE 'via finishing of flow%'
+  )
+  EXECUTE PROCEDURE flow.cancel_child_flows();
 
 
 CREATE OR REPLACE FUNCTION flow.is_node(_step_arguments JSONB) RETURNS BOOL AS
@@ -395,6 +457,46 @@ CREATE OR REPLACE VIEW flow.v_flow_task AS
   WHERE (task_data->>'flow_id')::BIGINT IS NOT NULL;
 
 
+/* A run succeeds if its imaginary 'end' node could run: 'end' depends on
+ * every leaf node (a node no other node in the run depends on), with no
+ * continue_on_failure, so the run succeeds when every leaf finished.  A
+ * failure that a continue_on_failure child recovered from is not a leaf, so
+ * it does not count.  A run with tasks still open is being cancelled and did
+ * not succeed; a run that pushed no tasks at all did.
+ *
+ * Only meaningful once the run is processed (flow.finish_parent() stores it
+ * in flow.flow.succeeded).
+ */
+CREATE OR REPLACE FUNCTION flow.flow_succeeded(_flow_id BIGINT) RETURNS BOOL AS
+$$
+  SELECT
+    CASE
+      WHEN EXISTS (
+        SELECT 1 FROM flow.v_flow_task t
+        WHERE t.flow_id = _flow_id AND t.processed IS NULL) THEN false
+      WHEN NOT EXISTS (
+        SELECT 1 FROM flow.v_flow_task t
+        WHERE t.flow_id = _flow_id) THEN true
+      ELSE NOT EXISTS (
+        SELECT 1
+        FROM flow.flow f
+        JOIN flow.flow_node fn ON fn.flow = f.flow
+        LEFT JOIN flow.v_flow_task t ON
+          t.flow_id = f.flow_id
+          AND t.node = fn.node
+          AND t.is_node
+        WHERE
+          f.flow_id = _flow_id
+          /* a leaf: nothing in this run depends on it */
+          AND NOT EXISTS (
+            SELECT 1 FROM flow.dependency d
+            WHERE d.flow_id = f.flow_id AND d.parent = fn.node)
+          /* and it did not finish: it failed, or never ran */
+          AND (t.task_id IS NULL OR t.failed))
+    END;
+$$ LANGUAGE SQL STABLE;
+
+
 /* Creates and sends tasks to async for processing.  It's tempting to locally 
  * record tasks for tracking purposes to simplify dependency lookups over the 
  * task table, but this introduces race conditions crossing the asynchronous
@@ -426,6 +528,8 @@ BEGIN
           CASE 
             /* empty nodes that execute (they have static steps) do no work */
             WHEN flow.is_node(t.step_arguments) AND n.empty THEN 'flow.no_op'
+            WHEN flow.is_node(t.step_arguments) AND n.node_to_flow IS NOT NULL
+              THEN 'flow.run_node_flow'
             WHEN flow.is_node(t.step_arguments)
               THEN COALESCE(n.node_routine, n.routine, n.node)
             ELSE COALESCE(n.step_routine, n.routine, n.node)
@@ -961,6 +1065,7 @@ BEGIN
       COALESCE(t.all_steps_must_complete, n.all_steps_must_complete),
     empty = COALESCE(t.empty, n.empty),
     steps_to_flow = COALESCE(t.steps_to_flow, n.steps_to_flow),
+    node_to_flow = t.node_to_flow,
     routine = t.routine,
     node_routine = t.node_routine,
     step_routine = t.step_routine,
@@ -1011,6 +1116,8 @@ BEGIN
 
   END IF;    
 
+  PERFORM flow.check_node_to_flow(_flow_name);
+
   /* optimize the optimizations! */
   PERFORM flow.set_terminate_on_failure(_flow_name);
 
@@ -1020,6 +1127,85 @@ BEGIN
   DROP TABLE tmp_step;
   DROP TABLE tmp_mutex;
 
+END;
+$$ LANGUAGE PLPGSQL;
+
+
+/* configure time checks for flows that run other flows:
+ *
+ * - a 'node_to_flow' node does nothing but run its flow: no routine, no
+ *   steps, not empty or synchronous, and a target that finishes
+ *   asynchronously (the node waits, yielded, for the child flow)
+ * - no flow may run itself, directly or through other flows, by either
+ *   'node_to_flow' or 'steps_to_flow'.  Nodes are shared between flows, so
+ *   the whole graph is checked, not just _flow.
+ *
+ * A child flow that is not configured yet is allowed (flows can be configured
+ * in any order); running the node then fails with 'Missing flow
+ * configuration'.
+ */
+CREATE OR REPLACE FUNCTION flow.check_node_to_flow(_flow TEXT) RETURNS VOID AS
+$$
+DECLARE
+  r RECORD;
+  _cycle TEXT[];
+BEGIN
+  FOR r IN
+    SELECT n.*, t.asynchronous_finish, t.target IS NOT NULL AS target_found
+    FROM flow.flow_node fn
+    JOIN flow.node n USING(node)
+    LEFT JOIN async.target t ON t.target = n.target
+    WHERE
+      fn.flow = _flow
+      AND n.node_to_flow IS NOT NULL
+  LOOP
+    IF r.routine IS NOT NULL OR r.node_routine IS NOT NULL
+      OR r.step_routine IS NOT NULL OR r.steps_to_flow IS NOT NULL
+      OR r.empty OR r.synchronous
+      OR EXISTS (SELECT 1 FROM flow.step s WHERE s.node = r.node)
+    THEN
+      RAISE EXCEPTION 'node % runs flow % (node_to_flow): it can not also have a routine, steps, steps_to_flow, empty or synchronous',
+        r.node, r.node_to_flow;
+    END IF;
+
+    IF r.target_found AND NOT COALESCE(r.asynchronous_finish, false)
+    THEN
+      RAISE EXCEPTION 'node % runs flow % (node_to_flow): its target % must finish asynchronously (async.target.asynchronous_finish)',
+        r.node, r.node_to_flow, r.target;
+    END IF;
+  END LOOP;
+
+  WITH RECURSIVE edge AS
+  (
+    SELECT DISTINCT fn.flow AS parent, x.child
+    FROM flow.flow_node fn
+    JOIN flow.node n USING(node)
+    CROSS JOIN LATERAL (VALUES (n.node_to_flow), (n.steps_to_flow)) x(child)
+    WHERE x.child IS NOT NULL
+  ),
+  walk(start, child, path) AS
+  (
+    SELECT parent, child, ARRAY[parent, child]
+    FROM edge
+    UNION ALL
+    SELECT w.start, e.child, w.path || e.child
+    FROM walk w
+    JOIN edge e ON e.parent = w.child
+    WHERE w.child <> w.start               /* found a cycle: stop */
+      AND NOT e.child = ANY(w.path[2:])    /* a loop not through start */
+  )
+  SELECT path INTO _cycle
+  FROM walk
+  WHERE child = start
+  ORDER BY cardinality(path)
+  LIMIT 1;
+
+  IF _cycle IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'flows can not run themselves: %',
+      array_to_string(_cycle, ' -> ')
+    USING HINT = 'via node_to_flow or steps_to_flow';
+  END IF;
 END;
 $$ LANGUAGE PLPGSQL;
 
