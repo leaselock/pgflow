@@ -274,8 +274,18 @@ The async demos push their 100,000 tasks at 80,000–103,000 tasks/s.
 
 ## Console performance
 
-The console polls every 5 seconds, so its queries run constantly while a page
-is open. On a large task history they can compete with the orchestrator:
+The console polls while a page is open: every second on a run, every 2
+seconds on the lists and the dashboard. The interval adapts to the database's
+work: a refresh may take up to a third of the time, so a refresh that costs
+the database 900 ms puts the next one about 2.7 s away, and the interval
+returns to its base as refreshes get cheaper. Refreshes never overlap. The
+cost is PostgREST's transaction time, which it reports with
+`server-timing-enabled` (set in `deploy/postgrest.conf`, the Docker stacks and
+`pgflow-local.sh`); without it, the console uses the time to the response
+headers, which includes the network. Hover over "auto refresh" to see the
+interval and the last refresh's cost.
+
+On a large task history the queries can still compete with the orchestrator:
 
 * **Task counts come from pgasync.** The dashboard and throughput chart read
   `async.task_minute` through `async.minute_counts()` (pgasync 3.0; see
@@ -290,7 +300,7 @@ is open. On a large task history they can compete with the orchestrator:
   `IMMUTABLE` (current pgasync); otherwise "latest 100 tasks" sorts the whole
   history (about 4 s on 700k tasks).
 * **Close idle console tabs when benchmarking.** Each open page adds requests
-  every 5 seconds.
+  every second or two. Hidden tabs don't refresh.
 * **Docker:** `deploy/docker-compose.yml` gives the database a 1 GB `/dev/shm`
   (`PGFLOW_SHM_SIZE`). Docker's 64 MB default ran out under stress tests.
 
@@ -473,7 +483,8 @@ cd deploy
 docker compose -f docker-compose.external.yml up -d   # UI on http://localhost:8080
 ```
 
-Without Docker, run PostgREST with `deploy/postgrest.conf`, and serve `web/`
+Without Docker, run PostgREST with `deploy/postgrest.conf` (keep
+`server-timing-enabled`: the console paces its refresh by it), and serve `web/`
 from any static server. Either proxy `/api/` to PostgREST (see
 `deploy/nginx.conf`) or open the UI once with `?api=http://host:3000` (the URL
 is remembered in the browser; PostgREST allows CORS by default).

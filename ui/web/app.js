@@ -115,9 +115,11 @@ async function request(method, path, { params, body, headers = {}, count, base: 
   if (settings.token && !noAuth) h.Authorization = `Bearer ${settings.token}`;
   if (body !== undefined) h['Content-Type'] = 'application/json';
   if (count) h.Prefer = `count=${count}`;
+  const t0 = performance.now();
   const res = await fetch(base + path + qs, {
     method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  meterRequest(res, performance.now() - t0);
   const text = await res.text();
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch { data = text; } }
@@ -135,6 +137,59 @@ async function request(method, path, { params, body, headers = {}, count, base: 
     return { rows: data, total: total && total !== '*' ? Number(total) : null };
   }
   return data;
+}
+
+/* ---------------------------------------------------------------- refresh
+ * Pages refresh on a short base interval, adapted to the database's work: a
+ * refresh may take up to REFRESH_SHARE of the time, so when one costs more,
+ * the next waits longer (cost / REFRESH_SHARE), and as refreshes get cheaper
+ * again the wait returns to the base.  A refresh's cost is the sum of its
+ * requests' database time, the load it puts on the database (its requests
+ * may run in parallel):
+ *   - PostgREST's transaction time, when it reports server timing
+ *     (server-timing-enabled; the Server-Timing header)
+ *   - else the time to the response headers: database time, plus
+ *     PostgREST's own work and the network round trip, but no download
+ * Refreshes are chained: one starts only after the last finished.
+ */
+const REFRESH_SHARE = 0.33;
+
+/* refreshes in progress: each sums the cost of the requests made meanwhile */
+const meters = new Set();
+
+function meterRequest(res, headersMs) {
+  if (!meters.size) return;
+  /* e.g. 'jwt;dur=0.1, parse;dur=0.2, plan;dur=0.1, transaction;dur=12.4,
+   * response;dur=0.3' */
+  const m = /(?:^|,)\s*transaction;dur=([\d.]+)/.exec(res.headers.get('Server-Timing') || '');
+  const cost = m ? Number(m[1]) : headersMs;
+  for (const meter of meters) {
+    meter.cost += cost;
+    meter.server = meter.server && !!m;
+  }
+}
+
+/* Run fn every ms (the base interval), adapted to its cost (above), while
+ * auto refresh is on, the page is visible and no dialog is open.
+ */
+function every(ms, fn) {
+  let timer = null, stopped = false;
+  const tick = async () => {
+    let wait = ms;
+    if (state.autoRefresh && !document.hidden && !$('#modal').open) {
+      const meter = { cost: 0, server: true };
+      meters.add(meter);
+      try { await fn(); } catch { /* pages report their own errors */ } finally { meters.delete(meter); }
+      wait = Math.max(ms, meter.cost / REFRESH_SHARE);
+      const el = $('label.refresh');
+      if (el) el.title = `refreshing every ${(wait / 1000).toFixed(1)}s`
+        + ` (base ${(ms / 1000).toFixed(1)}s); the last refresh took ${Math.round(meter.cost)} ms`
+        + ` of ${meter.server ? 'database time' : 'time to response (no server timing)'}`;
+    }
+    if (!stopped) timer = setTimeout(tick, wait);
+  };
+  timer = setTimeout(tick, ms);
+  state.timers.push(() => { stopped = true; clearTimeout(timer); });
 }
 
 const api = {
@@ -157,15 +212,8 @@ const can = {
   admin: () => state.who && state.who.can_admin,
 };
 
-function every(ms, fn) {
-  const id = setInterval(() => {
-    if (state.autoRefresh && !document.hidden && !$('#modal').open) fn();
-  }, ms);
-  state.timers.push(id);
-}
-
 function clearTimers() {
-  state.timers.forEach(clearInterval);
+  state.timers.forEach(stop => stop());
   state.timers = [];
   (state.cleanup || []).forEach(fn => fn());
   state.cleanup = [];
@@ -1037,7 +1085,7 @@ async function pageDashboard() {
     }
   };
   await load();
-  every(5000, load);
+  every(2000, load);
   onResize(load);
 }
 
@@ -1177,7 +1225,7 @@ async function pageRuns(query) {
     } catch (e) { $('#runs-scroll').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
   };
   await load();
-  every(5000, () => load(false));
+  every(2000, () => load(false));
   onResize(() => load());
 }
 
@@ -1616,7 +1664,7 @@ async function pageRun(id) {
     } catch (e) { toast(e.message, true); }
   };
   await load(true);
-  every(4000, () => { if (!run.complete || nodesCache.some(n => n.in_progress)) load(); });
+  every(1000, () => { if (!run.complete || nodesCache.some(n => n.in_progress)) return load(); });
 }
 
 /* ---------- flow configs */
@@ -1676,7 +1724,7 @@ async function pageFlows() {
     } catch (e) { $('#list').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
   };
   await Promise.all([load(), demoButtons()]);
-  every(10000, load);
+  every(3000, load);
 }
 
 function configGraphData(cfg) {
@@ -2177,7 +2225,7 @@ async function pageTasks(query) {
     } catch (e) { $('#tasks').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; $('#tasks-pager').innerHTML = ''; }
   };
   await load();
-  every(5000, load);
+  every(2000, load);
 }
 
 async function pageTask(id) {
@@ -2235,7 +2283,7 @@ async function pageTask(id) {
     return t;
   };
   const t = await load();
-  every(4000, async () => { if ($('#modal').open) return; const cur = await api.get('tasks', { task_id: 'eq.' + id, select: 'state' }); if (cur[0] && t && cur[0].state !== 'FINISHED') load(); });
+  every(2000, async () => { if ($('#modal').open) return; const cur = await api.get('tasks', { task_id: 'eq.' + id, select: 'state' }); if (cur[0] && t && cur[0].state !== 'FINISHED') return load(); });
 }
 
 /* ---------- targets, pools, workers, configuration */
@@ -2359,7 +2407,7 @@ async function pageTargets() {
   };
   $('#allw').onchange = load;
   await load();
-  every(5000, load);
+  every(2000, load);
 }
 
 /* ---------- orchestrator settings */
@@ -2516,8 +2564,7 @@ async function pageLog() {
   $('#hidetiming').onchange = reset;
   $('#clear').onclick = () => { logEl.innerHTML = ''; };
   await reset();
-  const id = setInterval(() => { if ($('#follow') && $('#follow').checked && !document.hidden) poll(); }, 2000);
-  state.timers.push(id);
+  every(1000, () => { if ($('#follow') && $('#follow').checked) return poll(); });
 }
 
 /* ---------- settings */

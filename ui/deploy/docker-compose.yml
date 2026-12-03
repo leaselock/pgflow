@@ -146,6 +146,9 @@ services:
       PGRST_JWT_SECRET: ${PGRST_JWT_SECRET:-pgflow-dev-secret-change-me-0123456789abcdef}
       PGRST_DB_MAX_ROWS: "5000"
       PGRST_SERVER_PORT: "3000"
+      # report database time (Server-Timing): the console paces its refresh
+      # by it
+      PGRST_SERVER_TIMING_ENABLED: "true"
     # uncomment to reach PostgREST directly (e.g. for scripts)
     # ports: ["3000:3000"]
 
