@@ -1278,9 +1278,10 @@ async function pageRuns(query) {
   const q = new URLSearchParams(query);
   let limit = 50;
   let offset = Number(q.get('offset') || 0);
-  /* child runs (flow nodes, steps that run a flow) are hidden unless asked
-     for: a large nested run would bury the top level runs, the ones watched
-     and cancelled.  A flow or ID filter is explicit, so it shows them */
+  /* runs started by a flow node of another run (sub-flows) are hidden
+     unless asked for: a large nested run would bury the top level runs, the
+     ones watched and cancelled.  Runs started by steps are always listed.
+     A flow or ID filter is explicit, so it shows them */
   const explicit = !!(q.get('flow') || q.get('id'));
   const showChildren = explicit || q.get('children') === '1';
   let configs = [];
@@ -1293,7 +1294,7 @@ async function pageRuns(query) {
         <label>Flow <select id="f-flow"><option value="">all</option>${configs.map(c => `<option ${q.get('flow') === c.flow ? 'selected' : ''}>${esc(c.flow)}</option>`).join('')}</select></label>
         <label>Status <select id="f-status"><option value="">any</option>${['Running', 'Finished', 'Failed', 'Cancelled'].map(s => `<option ${q.get('status') === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
         <label>Flow ID <input id="f-id" type="number" style="width:110px" value="${esc(q.get('id') || '')}"></label>
-        <label title="${explicit ? 'a flow or ID filter includes child runs' : 'runs started by a flow node or a step of another run'}"><input type="checkbox" id="f-children" ${showChildren ? 'checked' : ''} ${explicit ? 'disabled' : ''}> show child runs</label>
+        <label title="${explicit ? 'a flow or ID filter includes sub-flow runs' : 'runs started by a flow node of another run (runs started by steps are always listed)'}"><input type="checkbox" id="f-children" ${showChildren ? 'checked' : ''} ${explicit ? 'disabled' : ''}> show sub-flow runs</label>
       </div>
       <div id="runs-scroll" class="scroll nowrap"></div>
       <div id="runs-pager"></div>
@@ -1328,7 +1329,7 @@ async function pageRuns(query) {
     if (q.get('flow')) params.flow = 'eq.' + q.get('flow');
     if (q.get('status')) params.status = 'eq.' + q.get('status');
     if (q.get('id')) params.flow_id = 'eq.' + q.get('id');
-    if (!showChildren) params.parent_flow_id = 'is.null';
+    if (!showChildren) params.started_by_flow_node = 'is.false';
     try {
       const { rows, total } = await api.get('flow_runs', params, { count: 'exact' });
       $('#runs-scroll').innerHTML = runsTable(rows);

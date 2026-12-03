@@ -831,7 +831,18 @@ CREATE OR REPLACE VIEW pgflow_api.flow_runs AS
     f.parent_task_id,
     f.only_these_nodes,
     f.force_priority,
-    f.succeeded
+    f.succeeded,
+    /* started by a flow node (node_to_flow) of its parent run, not by a step
+     * (steps_to_flow): the parent flow's configuration says so, and outlives
+     * the parent's tasks
+     */
+    f.parent_flow_id IS NOT NULL AND EXISTS (
+      SELECT 1
+      FROM flow.flow p
+      JOIN flow.flow_node fn ON fn.flow = p.flow
+      JOIN flow.node n ON n.node = fn.node
+      WHERE p.flow_id = f.parent_flow_id AND n.node_to_flow = f.flow)
+      AS started_by_flow_node
   FROM flow.flow f
   /* a scalar subquery, not a LATERAL join: the planner turns that into a
    * plain join and aggregates every run before filtering.  This runs once
