@@ -647,7 +647,11 @@ BEGIN
     _parent_task_id := _parent_task_id,
     _force_priority := COALESCE(
       _force_priority,
-      (SELECT p.force_priority FROM flow.flow p WHERE p.flow_id = _parent_flow_id)));
+      (
+        SELECT p.force_priority
+        FROM flow.flow p
+        WHERE p.flow_id = _parent_flow_id
+      )));
 
   UPDATE flow.flow c SET parent_flow_id = _parent_flow_id
   WHERE

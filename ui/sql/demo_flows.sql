@@ -2555,8 +2555,10 @@ BEGIN
     RAISE EXCEPTION '%', CASE _args.node
       WHEN 'demo.sc_fetch_fx_rates' THEN 'demo: FX rate service unavailable (simulated)'
       WHEN 'demo.sc_sync_crm' THEN 'demo: CRM API rejected the batch (simulated)'
-      WHEN 'demo.nt_check_schema' THEN 'demo: unexpected column in the regional extract (simulated)'
-      WHEN 'demo.nt_fetch_partner' THEN 'demo: partner SFTP server refused the connection (simulated)'
+      WHEN 'demo.nt_check_schema'
+        THEN 'demo: unexpected column in the regional extract (simulated)'
+      WHEN 'demo.nt_fetch_partner'
+        THEN 'demo: partner SFTP server refused the connection (simulated)'
       ELSE 'demo: simulated failure'
     END;
   END IF;
@@ -2591,7 +2593,8 @@ END;
 $$ LANGUAGE plpgsql;
 
 /* the showcase's argument schema: demo.showcase_close, which the showcase
- * runs as a flow node, gets the showcase's arguments, so it takes the same */
+ * runs as a flow node, gets the showcase's arguments, so it takes the same
+ */
 CREATE OR REPLACE FUNCTION demo.showcase_schema() RETURNS JSONB AS
 $$
   SELECT $j$

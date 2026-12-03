@@ -89,7 +89,8 @@ BEGIN
 
     /* child runs that lost their parent run to a race in create_flow()
      * (see flow.create_child_flow()), while their parent task is still on
-     * record */
+     * record
+     */
     UPDATE flow.flow c SET parent_flow_id = (t.task_data->>'flow_id')::BIGINT
     FROM async.task t
     WHERE

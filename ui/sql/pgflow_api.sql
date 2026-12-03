@@ -676,9 +676,11 @@ CREATE OR REPLACE VIEW pgflow_api.flow_runs AS
       WHEN f.processed IS NULL THEN 'Running'
       /* flow 3.0+: a run succeeded if every leaf node finished (a failure
        * recovered by continue_on_failure does not count); one that did not
-       * is Failed, or Cancelled if nothing in it failed */
+       * is Failed, or Cancelled if nothing in it failed
+       */
       WHEN f.succeeded THEN 'Finished'
-      WHEN f.succeeded IS NOT NULL AND COALESCE(f.count_failed_nodes, 0) > 0 THEN 'Failed'
+      WHEN f.succeeded IS NOT NULL
+        AND COALESCE(f.count_failed_nodes, 0) > 0 THEN 'Failed'
       WHEN f.succeeded IS NOT NULL THEN 'Cancelled'
       WHEN COALESCE(f.count_failed_nodes, (x.i->>'count_failed_nodes')::BIGINT) > 0 THEN 'Failed'
       WHEN COALESCE(f.count_finished_nodes, (x.i->>'count_finished_nodes')::BIGINT)
@@ -741,15 +743,20 @@ CREATE OR REPLACE VIEW pgflow_api.flow_run_nodes AS
   FROM flow.v_flow_node_status s
   JOIN flow.node n USING (node)
   /* a node that runs a flow (node_to_flow): its latest child run, and how
-   * far that run got, for the node's progress bar */
+   * far that run got, for the node's progress bar
+   */
   LEFT JOIN LATERAL
   (
     SELECT
       cf.flow_id AS child_flow_id,
-      (SELECT count(*) FROM flow.flow_node fn WHERE fn.flow = cf.flow) AS child_nodes,
+      (
+        SELECT count(*) FROM flow.flow_node fn WHERE fn.flow = cf.flow
+      ) AS child_nodes,
       count(*) FILTER (WHERE cs.status = 'Finished') AS child_finished,
-      count(*) FILTER (WHERE cs.status IN ('Failed', 'Cancelled')) AS child_failed,
-      count(*) FILTER (WHERE cs.status IN ('Running', 'Running Steps')) AS child_running,
+      count(*) FILTER (
+        WHERE cs.status IN ('Failed', 'Cancelled')) AS child_failed,
+      count(*) FILTER (
+        WHERE cs.status IN ('Running', 'Running Steps')) AS child_running,
       count(*) FILTER (WHERE cs.status = 'Running Async') AS child_yielded
     FROM
     (

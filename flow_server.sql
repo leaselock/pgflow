@@ -505,7 +505,8 @@ $$
         FROM flow.flow f
         JOIN flow.flow_node fn ON fn.flow = f.flow
         /* the node's own task only: its status already accounts for its
-         * steps (all_steps_must_complete) */
+         * steps (all_steps_must_complete) 
+         */
         LEFT JOIN flow.v_flow_task t ON
           t.flow_id = f.flow_id
           AND t.node = fn.node
@@ -514,7 +515,8 @@ $$
           f.flow_id = _flow_id
           /* a leaf: nothing in this run depends on it.  flow.dependency is
            * this run's own copy of the dependencies, made when it was
-           * created, so reconfiguring the flow since doesn't change it */
+           * created, so reconfiguring the flow since doesn't change it 
+           */
           AND NOT EXISTS (
             SELECT 1 FROM flow.dependency d
             WHERE d.flow_id = f.flow_id AND d.parent = fn.node)
@@ -524,7 +526,8 @@ $$
            *     is not failed, so it counts as finished
            *   - no task: never pushed.  Downstream of a failure,
            *     terminate_on_failure skips pushing DOA tasks, so a missing
-           *     task means the failure reached this leaf */
+           *     task means the failure reached this leaf 
+           */
           AND (t.task_id IS NULL OR t.failed))
     END;
 $$ LANGUAGE SQL STABLE;
@@ -1197,13 +1200,17 @@ BEGIN
       OR r.empty OR r.synchronous
       OR EXISTS (SELECT 1 FROM flow.step s WHERE s.node = r.node)
     THEN
-      RAISE EXCEPTION 'node % runs flow % (node_to_flow): it can not also have a routine, steps, steps_to_flow, empty or synchronous',
+      RAISE EXCEPTION
+        'node % runs flow % (node_to_flow): it can not also have a routine, '
+        'steps, steps_to_flow, empty or synchronous',
         r.node, r.node_to_flow;
     END IF;
 
     IF r.target_found AND NOT COALESCE(r.asynchronous_finish, false)
     THEN
-      RAISE EXCEPTION 'node % runs flow % (node_to_flow): its target % must finish asynchronously (async.target.asynchronous_finish)',
+      RAISE EXCEPTION
+        'node % runs flow % (node_to_flow): its target % must finish '
+        'asynchronously (async.target.asynchronous_finish)',
         r.node, r.node_to_flow, r.target;
     END IF;
   END LOOP;
