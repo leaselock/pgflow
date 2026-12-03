@@ -1767,27 +1767,59 @@ CREATE OR REPLACE FUNCTION flow.flow_succeeded(_flow_id BIGINT) RETURNS BOOL AS
 $$
   SELECT
     CASE
+      /* Tasks still open: the run is being cancelled.  A run finishes
+       * normally (flow.async_loop()) only once none of its tasks is open,
+       * but flow.cancel() marks the run processed first and cancels its
+       * open tasks afterwards, so this is how a cancel looks from
+       * flow.finish_parent().  A cancelled run did not succeed, whatever
+       * its nodes had done so far.  (Called on a run still in progress,
+       * this also answers false: not decided yet.)
+       */
       WHEN EXISTS (
         SELECT 1 FROM flow.v_flow_task t
         WHERE t.flow_id = _flow_id AND t.processed IS NULL) THEN false
+
+      /* No tasks at all: flow.create_flow() pushed no root tasks (a flow
+       * with no nodes, say) and finished the run on the spot.  Nothing ran,
+       * so nothing failed: it succeeded.  Without this branch, the leaf
+       * check below would find every leaf "never ran" and call it failed.
+       */
       WHEN NOT EXISTS (
         SELECT 1 FROM flow.v_flow_task t
         WHERE t.flow_id = _flow_id) THEN true
+
+      /* The run finished normally: it succeeded if its imaginary 'end'
+       * node could run, i.e. no leaf node failed to finish.  Only leaves
+       * matter: a failed node with children has either been recovered from
+       * (a continue_on_failure child ran) or has passed its failure down
+       * (its children are DOA, or were never pushed), so its outcome
+       * reaches the leaves either way.
+       */
       ELSE NOT EXISTS (
         SELECT 1
         FROM flow.flow f
         JOIN flow.flow_node fn ON fn.flow = f.flow
+        /* the node's own task only: its status already accounts for its
+         * steps (all_steps_must_complete) */
         LEFT JOIN flow.v_flow_task t ON
           t.flow_id = f.flow_id
           AND t.node = fn.node
           AND t.is_node
         WHERE
           f.flow_id = _flow_id
-          /* a leaf: nothing in this run depends on it */
+          /* a leaf: nothing in this run depends on it.  flow.dependency is
+           * this run's own copy of the dependencies, made when it was
+           * created, so reconfiguring the flow since doesn't change it */
           AND NOT EXISTS (
             SELECT 1 FROM flow.dependency d
             WHERE d.flow_id = f.flow_id AND d.parent = fn.node)
-          /* and it did not finish: it failed, or never ran */
+          /* and it did not finish:
+           *   - t.failed: FAILED, TIMED_OUT, CANCELED or DOA.  A node left
+           *     out by only_these_nodes ran as EMPTY, which finishes and
+           *     is not failed, so it counts as finished
+           *   - no task: never pushed.  Downstream of a failure,
+           *     terminate_on_failure skips pushing DOA tasks, so a missing
+           *     task means the failure reached this leaf */
           AND (t.task_id IS NULL OR t.failed))
     END;
 $$ LANGUAGE SQL STABLE;
