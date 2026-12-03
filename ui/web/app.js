@@ -1736,7 +1736,7 @@ async function pageRun(id, pickNode = null) {
 async function pageFlows() {
   /* fit layout: the grid scrolls inside its panel, header row stays put */
   app().classList.add('fit');
-  app().innerHTML = head('Flows', `${refreshToggle()}<span class="actions" id="demo-btns"></span>${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
+  app().innerHTML = head('Flows', `${refreshToggle()}${can.operate() ? '<span class="actions"><button class="small" id="run-clear" hidden>Clear</button><button class="primary" id="run-sel" disabled>Run selected</button></span>' : ''}<span class="actions" id="demo-btns"></span>${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
     '<div class="card fill fit-body"><div class="scroll" id="list"></div></div>';
   bindRefreshToggle();
 
@@ -1767,12 +1767,47 @@ async function pageFlows() {
       });
   };
 
+  /* several flows run at once, each with its default arguments (those its
+     argument schema gives); a flow that can't run that way (a required
+     argument with no default) can't be picked */
+  const picked = new Set();
+  let pickAnchor = null;
+  const updatePicked = () => {
+    if (!$('#run-sel')) return;
+    $('#run-sel').disabled = picked.size === 0;
+    $('#run-sel').textContent = picked.size ? `Run selected (${picked.size})` : 'Run selected';
+    $('#run-clear').hidden = picked.size === 0;
+  };
+  if ($('#run-clear')) $('#run-clear').onclick = () => {
+    picked.clear(); updatePicked();
+    $$('[data-pick]', $('#list')).forEach(cb => { cb.checked = false; });
+  };
+  if ($('#run-sel')) $('#run-sel').onclick = () => {
+    const flows = [...picked].sort();
+    confirmDialog(`Run ${flows.length} ${flows.length === 1 ? 'flow' : 'flows'}`,
+      `Start a run of each, with its default arguments:<ul class="run-list">${flows.map(f => `<li>${esc(f)}</li>`).join('')}</ul>`,
+      'Run', async () => {
+        const runs = await api.rpc('run_flows', { _flows: flows });
+        picked.clear(); updatePicked();
+        if (runs.length === 1) { location.hash = `#/runs/${runs[0].flow_id}`; return; }
+        toast(`Started ${runs.length} runs`);
+        load();
+        /* after the confirm dialog closes (it's the same dialog) */
+        setTimeout(() => modal(`<h3>Started ${runs.length} runs</h3><ul class="run-list">${runs.map(r => `<li><a href="#/runs/${r.flow_id}">#${r.flow_id}</a> ${esc(r.flow)}</li>`).join('')}</ul>
+          <div class="buttons"><button value="cancel">Close</button></div>`, () => {}), 0);
+      }, false);
+  };
+
   const load = async () => {
     try {
       /* most recently run first (likely the interesting ones), then by name */
       const rows = await api.get('flow_configs', { order: 'last_execution_time.desc.nullslast,flow' });
       const top = $('#list').scrollTop;
+      const pickCol = can.operate() ? [{ label: '', render: r => r.default_arguments_error
+        ? `<input type="checkbox" disabled title="${esc(`Can't run with default arguments: ${r.default_arguments_error}`)}">`
+        : `<input type="checkbox" data-pick="${esc(r.flow)}" ${picked.has(r.flow) ? 'checked' : ''} title="run with its default arguments, with others picked">` }] : [];
       $('#list').innerHTML = table(rows, [
+        ...pickCol,
         { label: 'Flow', render: r => `<a href="#/flows/${encodeURIComponent(r.flow)}"><b>${esc(r.flow)}</b></a>` },
         { key: 'count_nodes', label: 'Nodes', cls: 'num' },
         { key: 'count_runs', label: 'Runs', cls: 'num' },
@@ -1785,6 +1820,24 @@ async function pageFlows() {
       $('#list').scrollTop = top;
       bindRows($('#list'), rows, r => { location.hash = `#/flows/${encodeURIComponent(r.flow)}`; });
       $$('[data-run]', $('#list')).forEach(b => b.onclick = () => runFlowDialog(b.dataset.run));
+      /* a flow picked that has since gone (or can't run with defaults) */
+      for (const f of picked) if (!rows.some(r => r.flow === f && !r.default_arguments_error)) picked.delete(f);
+      updatePicked();
+      /* shift-click sets every pickable flow from the last one clicked to
+         this one as this one now is (the anchor is a flow, not a row: a
+         refresh can reorder the rows) */
+      const boxes = $$('[data-pick]', $('#list'));
+      boxes.forEach(cb => cb.onclick = ev => {
+        const i = boxes.indexOf(cb);
+        const a = boxes.findIndex(b => b.dataset.pick === pickAnchor);
+        const range = ev.shiftKey && a >= 0 ? boxes.slice(Math.min(a, i), Math.max(a, i) + 1) : [cb];
+        for (const b of range) {
+          b.checked = cb.checked;
+          b.checked ? picked.add(b.dataset.pick) : picked.delete(b.dataset.pick);
+        }
+        pickAnchor = cb.dataset.pick;
+        updatePicked();
+      });
     } catch (e) { $('#list').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
   };
   await Promise.all([load(), demoButtons()]);

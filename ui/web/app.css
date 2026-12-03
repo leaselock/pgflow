@@ -131,6 +131,9 @@ main { flex: 1; min-width: 0; padding: 20px 28px 60px; }
 /* a long list in a page that scrolls: it scrolls inside its card */
 .scroll.capped { max-height: 420px; overflow: auto; }
 
+/* flows page: the flows a multi-flow run starts, and their runs */
+ul.run-list { margin: 8px 0 0; padding-left: 18px; max-height: 50vh; overflow: auto; }
+
 /* pool page: what kind of pool, and whether it's at its limit */
 .pool-tags { align-items: center; font-size: 13px; }
 

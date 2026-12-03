@@ -930,6 +930,19 @@ CREATE OR REPLACE VIEW pgflow_api.flow_run_tasks AS
   FROM flow.v_flow_task_status s
   WHERE s.task_id IS NOT NULL;
 
+/* A flow's default arguments: each top level argument its schema gives a
+ * default, with that default (what the run dialog fills in)
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.default_arguments(_schema JSONB)
+  RETURNS JSONB AS
+$$
+  SELECT COALESCE(
+    jsonb_object_agg(p.key, p.value->'default')
+      FILTER (WHERE p.value ? 'default'),
+    '{}')
+  FROM jsonb_each(COALESCE(_schema->'properties', '{}')) p;
+$$ LANGUAGE SQL IMMUTABLE;
+
 CREATE OR REPLACE VIEW pgflow_api.flow_configs AS
   SELECT
     c.flow,
@@ -942,7 +955,17 @@ CREATE OR REPLACE VIEW pgflow_api.flow_configs AS
     (SELECT count(*) FROM flow.flow_node fn WHERE fn.flow = c.flow)
       AS count_nodes,
     (SELECT count(*) FROM flow.flow f WHERE f.flow = c.flow) AS count_runs,
-    c.argument_schema
+    c.argument_schema,
+    /* why the flow can't run with its default arguments (a required one
+     * has no default, say); NULL when it can
+     */
+    NULLIF(
+      array_to_string(
+        flow.json_schema_errors(
+          c.argument_schema,
+          pgflow_api.default_arguments(c.argument_schema)),
+        '; '),
+      '') AS default_arguments_error
   FROM flow.v_flow_configuration c;
 
 CREATE OR REPLACE VIEW pgflow_api.flow_config_nodes AS
@@ -1420,6 +1443,47 @@ BEGIN
     COALESCE(_arguments, '{}'),
     NULLIF(_only_these_nodes, '{}'),
     _force_priority := _priority);
+END;
+$$ LANGUAGE PLPGSQL SECURITY DEFINER;
+
+/* Run several flows, each with its default arguments: all of them or, if
+ * any can't run that way (or doesn't exist), none.  Returns each flow's new
+ * run.
+ */
+CREATE OR REPLACE FUNCTION pgflow_api.run_flows(_flows TEXT[])
+  RETURNS TABLE (flow TEXT, flow_id BIGINT) AS
+$$
+DECLARE
+  _bad TEXT;
+  _f RECORD;
+BEGIN
+  PERFORM pgflow_api.require('operator');
+
+  SELECT string_agg(
+    format('%s (%s)', w.flow, COALESCE(c.default_arguments_error, 'not found')),
+    '; ')
+  INTO _bad
+  FROM unnest(_flows) w(flow)
+  LEFT JOIN pgflow_api.flow_configs c USING (flow)
+  WHERE c.flow IS NULL OR c.default_arguments_error IS NOT NULL;
+
+  IF _bad IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'can''t run with default arguments: %', _bad;
+  END IF;
+
+  FOR _f IN
+    SELECT DISTINCT ON (w.flow) w.flow, w.n, c.argument_schema
+    FROM unnest(_flows) WITH ORDINALITY w(flow, n)
+    JOIN flow.flow_configuration c USING (flow)
+    ORDER BY w.flow, w.n
+  LOOP
+    flow := _f.flow;
+    flow_id := flow.create_flow(
+      _f.flow,
+      pgflow_api.default_arguments(_f.argument_schema));
+    RETURN NEXT;
+  END LOOP;
 END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
 
@@ -2102,7 +2166,8 @@ GRANT EXECUTE ON FUNCTION
   pgflow_api.has_level(TEXT),
   pgflow_api.is_admin(),
   pgflow_api.require(TEXT),
-  pgflow_api.redact(TEXT)
+  pgflow_api.redact(TEXT),
+  pgflow_api.default_arguments(JSONB)
 TO pgflow_anon, pgflow_viewer;
 
 GRANT EXECUTE ON FUNCTION
@@ -2123,6 +2188,7 @@ TO pgflow_viewer;
 
 GRANT EXECUTE ON FUNCTION
   pgflow_api.run_flow(TEXT, JSONB, TEXT[], INT),
+  pgflow_api.run_flows(TEXT[]),
   pgflow_api.cancel_flow(BIGINT),
   pgflow_api.restart_flow(BIGINT, TEXT),
   pgflow_api.rerun_flow(BIGINT),
