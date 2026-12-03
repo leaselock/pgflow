@@ -572,13 +572,20 @@ CREATE OR REPLACE VIEW pgflow_api.target_activity AS
   SELECT target, tasks_entered_24h, tasks_entered_1h, tasks_entered_1m
   FROM pgflow_api.target_activity_counts();
 
+/* Pools: the configured ones, and those made on the fly while they have
+ * work (a task's own pool, e.g. one per customer from
+ * concurrency_group_routine), which only the tracker lists.  A pool made on
+ * the fly takes the default limit (default_concurrency_pool_workers): that
+ * is its max_workers here, with configured false.
+ */
 CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
   SELECT
-    cp.concurrency_pool,
-    cp.max_workers,
+    p.concurrency_pool,
+    COALESCE(cp.max_workers, c.default_concurrency_pool_workers)
+      AS max_workers,
     COALESCE(cpt.workers, 0) AS workers,
     EXISTS (
-      SELECT 1 FROM async.target t WHERE t.target = cp.concurrency_pool)
+      SELECT 1 FROM async.target t WHERE t.target = p.concurrency_pool)
       AS is_target_pool,
     /* from the index async uses to fetch them, up to 10001 (see targets) */
     (
@@ -590,15 +597,31 @@ CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
         WHERE
           async.task_execution_state(r) = 'READY'
           AND COALESCE(r.source, '') != 'async.finish'
-          AND r.concurrency_pool = cp.concurrency_pool
+          AND r.concurrency_pool = p.concurrency_pool
         LIMIT 10001
       ) x
     ) AS pending_tasks,
-    /* the limit async enforces: the configured one, unless set for now
-     * with async.set_pool_limit() (until the orchestrator restarts) */
-    COALESCE(cpt.max_workers, cp.max_workers) AS pool_limit,
-    COALESCE(cpt.max_workers <> cp.max_workers, false) AS limit_overridden
-  FROM async.concurrency_pool cp
+    /* the limit async enforces: the configured one (or the default), unless
+     * set for now with async.set_pool_limit() (until the orchestrator
+     * restarts)
+     */
+    COALESCE(
+      cpt.max_workers,
+      cp.max_workers,
+      c.default_concurrency_pool_workers) AS pool_limit,
+    COALESCE(
+      cpt.max_workers
+        <> COALESCE(cp.max_workers, c.default_concurrency_pool_workers),
+      false) AS limit_overridden,
+    cp.concurrency_pool IS NOT NULL AS configured
+  FROM
+  (
+    SELECT concurrency_pool FROM async.concurrency_pool
+    UNION
+    SELECT concurrency_pool FROM async.concurrency_pool_tracker
+  ) p
+  CROSS JOIN async.control c
+  LEFT JOIN async.concurrency_pool cp USING (concurrency_pool)
   LEFT JOIN async.concurrency_pool_tracker cpt USING (concurrency_pool);
 
 /* The dashboard's pool line, in one row: how many pools have work, and how
