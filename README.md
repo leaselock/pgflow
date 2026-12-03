@@ -715,7 +715,7 @@ orchestrator. Access is role based: viewer, operator or admin.
 
 ## Demo flows
 
-`ui/sql/demo_flows.sql` installs 28 example flows (the Docker stack loads them
+`ui/sql/demo_flows.sql` installs 29 example flows (the Docker stack loads them
 by default). There are stress tests for both libraries: 10k-task fan-outs,
 wide and deep DAGs, sub-flow fan-out, pool contention and async callbacks.
 There are also common orchestration patterns: nightly ETL with a data-quality

@@ -734,21 +734,35 @@ CREATE OR REPLACE VIEW pgflow_api.flow_run_nodes AS
     s.in_progress,
     s.steps_yielded,
     n.node_to_flow,
-    c.child_flow_id,
+    cf.flow_id AS child_flow_id,
     c.child_nodes,
     c.child_finished,
     c.child_failed,
     c.child_running,
-    c.child_yielded
+    c.child_yielded,
+    n.steps_to_flow
   FROM flow.v_flow_node_status s
   JOIN flow.node n USING (node)
-  /* a node that runs a flow (node_to_flow): its latest child run, and how
-   * far that run got, for the node's progress bar
+  /* a node that runs a flow (node_to_flow): its latest child run */
+  LEFT JOIN LATERAL
+  (
+    SELECT f.flow_id, f.flow
+    FROM flow.v_flow_task t
+    JOIN flow.flow f ON f.parent_task_id = t.task_id
+    WHERE
+      t.flow_id = s.flow_id
+      AND t.node = s.node
+      AND t.is_node
+    ORDER BY f.flow_id DESC
+    LIMIT 1
+  ) cf ON n.node_to_flow IS NOT NULL
+  /* how far the child run got, for the node's progress bar.  A lateral
+   * subquery of its own, so that node status is computed for the child run
+   * only: joined directly, the planner computed it for every run
    */
   LEFT JOIN LATERAL
   (
     SELECT
-      cf.flow_id AS child_flow_id,
       (
         SELECT count(*) FROM flow.flow_node fn WHERE fn.flow = cf.flow
       ) AS child_nodes,
@@ -758,21 +772,9 @@ CREATE OR REPLACE VIEW pgflow_api.flow_run_nodes AS
       count(*) FILTER (
         WHERE cs.status IN ('Running', 'Running Steps')) AS child_running,
       count(*) FILTER (WHERE cs.status = 'Running Async') AS child_yielded
-    FROM
-    (
-      SELECT f.flow_id, f.flow
-      FROM flow.v_flow_task t
-      JOIN flow.flow f ON f.parent_task_id = t.task_id
-      WHERE
-        t.flow_id = s.flow_id
-        AND t.node = s.node
-        AND t.is_node
-      ORDER BY f.flow_id DESC
-      LIMIT 1
-    ) cf
-    LEFT JOIN flow.v_flow_node_status cs ON cs.flow_id = cf.flow_id
-    GROUP BY cf.flow_id, cf.flow
-  ) c ON n.node_to_flow IS NOT NULL;
+    FROM flow.v_flow_node_status cs
+    WHERE cs.flow_id = cf.flow_id
+  ) c ON cf.flow_id IS NOT NULL;
 
 CREATE OR REPLACE VIEW pgflow_api.flow_run_dependencies AS
   SELECT flow_id::BIGINT AS flow_id, parent, child, continue_on_failure

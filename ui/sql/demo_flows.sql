@@ -2509,6 +2509,7 @@ $$ LANGUAGE plpgsql;
  *                           +-> load_facts (12 steps) ----------+-> analyze -------+
  *                           +-> enrich_geo (10 yielded steps) -> score_risk -------+-> reconcile
  *                           +-> fetch_fx_rates ..> fx_fallback -> convert_amounts -+
+ *                           +-> {regional_feeds} -> feed_summary ------------------+
  *                           +-> sync_crm -> crm_dashboard
  *
  *   reconcile -> publish -+..> notify -+-> [close_period]
@@ -2518,6 +2519,11 @@ $$ LANGUAGE plpgsql;
  *   showcase's own arguments, and finishes when that run does:
  *     archive (6 steps) -> verify_archive -+-> close_books
  *     snapshot_ledgers --------------------+
+ *
+ *   {regional_feeds} runs a flow per step (steps_to_flow): one run of
+ *   demo.showcase_region for each of 4 regions, with the showcase's
+ *   arguments and the region:
+ *     build_feed -> upload_feed
  *
  * Waiting: enrich_geo's steps and score_risk run on DEMO_ASYNC: their tasks
  * return at once and then wait, holding no worker, until the simulated
@@ -2530,6 +2536,11 @@ $$ LANGUAGE plpgsql;
  *     and the path carries on
  *   - sync_crm fails; crm_dashboard is cancelled with it (DOA), but nothing
  *     else depends on them, so the rest of the run completes
+ *   - the south region's upload_feed fails, so its demo.showcase_region run
+ *     fails.  A step that runs a flow finishes when the run does, whatever
+ *     its outcome, so regional_feeds finishes and the path carries on: the
+ *     failure stays in the child run (compare close_period, a flow node,
+ *     whose run's outcome is its own)
  * A run succeeds when every path into its end finished, so the recovered FX
  * failure doesn't count, but the cancelled crm_dashboard does: the run ends
  * Failed.  {"failures": false} gives a clean run.  fail_pct adds random
@@ -2592,6 +2603,37 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+/* a step per region: each runs demo.showcase_region (steps_to_flow), with
+ * the step's arguments, the showcase's own and the region, as its arguments
+ */
+CREATE OR REPLACE PROCEDURE demo.sc_plan_regions(
+  _args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _steps JSONB[] := array(
+    SELECT COALESCE(_args.flow_arguments, '{}') || jsonb_build_object('region', r)
+    FROM unnest(array['east', 'west', 'north', 'south']) r);
+BEGIN
+  CALL demo.sc_work(_args);
+  CALL flow.push_steps(_args.flow_id, _args.node, _steps);
+END;
+$$ LANGUAGE plpgsql;
+
+/* a region's upload: the south region's fails when failures is on */
+CREATE OR REPLACE PROCEDURE demo.sc_upload_feed(
+  _args flow.callback_arguments_t) AS
+$$
+BEGIN
+  CALL demo.sc_work(_args);
+  IF COALESCE(demo.arg_text_or_default(_args, 'failures')::BOOL, true)
+    AND _args.flow_arguments->>'region' = 'south'
+  THEN
+    RAISE EXCEPTION
+      'demo: south region feed rejected by the partner portal (simulated)';
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
 /* the showcase's argument schema: demo.showcase_close, which the showcase
  * runs as a flow node, gets the showcase's arguments, so it takes the same
  */
@@ -2615,6 +2657,28 @@ $$
     }$j$::JSONB;
 $$ LANGUAGE SQL IMMUTABLE;
 
+
+/* demo.showcase_region's argument schema: the showcase's, and the region
+ * its regional_feeds step adds
+ */
+CREATE OR REPLACE FUNCTION demo.showcase_region_schema() RETURNS JSONB AS
+$$
+  SELECT jsonb_set(
+    jsonb_set(
+      demo.showcase_schema(),
+      '{properties,region}',
+      $j$
+        {"type": "string", "enum": ["east", "west", "north", "south"],
+         "default": "east", "description": "the region whose feed to build"}
+      $j$),
+    '{x-order}',
+    '["region", "sleep_ms", "jitter", "failures", "fail_pct"]')
+    || $j$
+      {"description":
+         "a regional feed: demo.showcase's regional_feeds runs one per region"}
+    $j$;
+$$ LANGUAGE SQL IMMUTABLE;
+
 CREATE OR REPLACE PROCEDURE demo.configure_showcase() AS
 $cfg$
 BEGIN
@@ -2632,6 +2696,18 @@ BEGIN
        "dependencies": [{"parent": "demo.sc_archive"}]},
       {"node": "demo.sc_close_books", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_verify_archive"}, {"parent": "demo.sc_snapshot_ledgers"}]}
+    ]
+  }$j$::JSONB);
+
+  /* a regional feed: the showcase runs one per region (steps_to_flow) */
+  PERFORM flow.configure_flow('demo.showcase_region',
+    jsonb_build_object('argument_schema', demo.showcase_region_schema())
+    || $j$
+  {
+    "nodes": [
+      {"node": "demo.sc_build_feed", "target": "SELF", "routine": "demo.sc_work"},
+      {"node": "demo.sc_upload_feed", "target": "SELF", "routine": "demo.sc_upload_feed",
+       "dependencies": [{"parent": "demo.sc_build_feed"}]}
     ]
   }$j$::JSONB);
 
@@ -2661,6 +2737,11 @@ BEGIN
        "dependencies": [{"parent": "demo.sc_validate"}]},
       {"node": "demo.sc_sync_crm", "target": "SELF", "routine": "demo.sc_flaky",
        "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_regional_feeds", "target": "DEMO_ASYNC", "synchronous": true,
+       "node_routine": "demo.sc_plan_regions", "steps_to_flow": "demo.showcase_region",
+       "dependencies": [{"parent": "demo.sc_validate"}]},
+      {"node": "demo.sc_feed_summary", "target": "SELF", "routine": "demo.sc_work",
+       "dependencies": [{"parent": "demo.sc_regional_feeds"}]},
       {"node": "demo.sc_refresh_marts", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_load_dimensions"}, {"parent": "demo.sc_load_facts"}]},
       {"node": "demo.sc_analyze", "target": "SELF", "routine": "demo.sc_work",
@@ -2676,7 +2757,8 @@ BEGIN
        "dependencies": [{"parent": "demo.sc_sync_crm"}]},
       {"node": "demo.sc_reconcile", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_refresh_marts"}, {"parent": "demo.sc_analyze"},
-                        {"parent": "demo.sc_score_risk"}, {"parent": "demo.sc_convert_amounts"}]},
+                        {"parent": "demo.sc_score_risk"}, {"parent": "demo.sc_convert_amounts"},
+                        {"parent": "demo.sc_feed_summary"}]},
       {"node": "demo.sc_publish", "target": "SELF", "routine": "demo.sc_work",
        "dependencies": [{"parent": "demo.sc_reconcile"}]},
       {"node": "demo.sc_notify", "target": "SELF", "routine": "demo.sc_work",
@@ -3014,8 +3096,11 @@ DELETE FROM demo.catalog WHERE flow NOT LIKE 'demo.%';
 INSERT INTO demo.catalog(flow, category, description, example_arguments, failure_arguments)
 VALUES
   ('demo.showcase', 'basics',
-   'nightly ETL shaped flow to watch: 4 parallel extracts, 5 branches after validation (fact steps, callbacks that yield, a failure recovered by a fallback, a failure that ends its branch), reconcile, publish, and a period close that runs as a flow node',
+   'nightly ETL shaped flow to watch: 4 parallel extracts, 6 branches after validation (fact steps, callbacks that yield, a failure recovered by a fallback, a flow run per region from steps, a failure that ends its branch), reconcile, publish, and a period close that runs as a flow node',
    '{"sleep_ms": 2500}', '{"sleep_ms": 2500, "fail_pct": 10}'),
+  ('demo.showcase_region', 'basics',
+   'a showcase regional feed (build, upload): demo.showcase runs one per region from its regional_feeds steps; the south region''s upload fails',
+   '{"sleep_ms": 2500, "region": "east"}', '{"sleep_ms": 2500, "region": "south"}'),
   ('demo.showcase_close', 'basics',
    'the showcase period close (archive, verify, snapshot, close books): demo.showcase runs it as its close_period flow node',
    '{"sleep_ms": 2500}', '{"sleep_ms": 2500, "fail_pct": 10}'),

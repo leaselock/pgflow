@@ -396,25 +396,39 @@ function stepBar(progress) {
 const START_ID = '<start>', END_ID = '<end>';
 const isTerminal = id => id === START_ID || id === END_ID;
 
-/* nodes: [{node, target, status?, lines: [], progress?, runsFlow?}]
+/* nodes: [{node, id?, cluster?, target, status?, lines: [], progress?,
+ *   runsFlow?, stepsFlow?}]
+ * id: the node's id in the graph (default: node).  A node drawn inside an
+ * expanded flow node has a path id (see expandGraph), as a node can be in
+ * both flows
+ * cluster: the key of the expanded flow node the node is drawn in
  * runsFlow: the flow a node runs (node_to_flow): drawn with a double border
- * and a ⊞ marker (a collapsed sub-process, as in BPMN), and opened on click
- * edges: [{parent, child, continue_on_failure}]
+ * and a ⊞ marker (a collapsed sub-process, as in BPMN)
+ * stepsFlow: the flow each of a node's steps runs (steps_to_flow): a ⦀
+ * marker (BPMN's parallel multi-instance), as the node runs many
+ * edges: [{parent, child, continue_on_failure, ltail?, lhead?, from?}]
+ * ltail / lhead: the edge leaves / enters an expanded flow node (its key)
+ * from: {node, status} of the expanded flow node an edge leaves: it colours
+ * the edge, as the flow node's outcome is what its children wait for
+ * clusters: [{key, parent?, node, flow, status?, lines}]: expanded flow nodes
+ * terminals: {starts: [{id, lhead?}], ends: [{id, ltail?, from?}]}: the
+ * nodes start feeds and end is fed by (default: worked out from the edges)
  * start: label lines for the start node (the flow, the run)
  */
-function buildDot(nodes, edges, { rankdir = 'TB', selected, start = [] } = {}) {
+function buildDot(nodes, edges, { rankdir = 'TB', selected, start = [], clusters = [], terminals } = {}) {
   if (rankdir !== 'LR') rankdir = 'TB';
+  const idOf = n => n.id ?? n.node;
   const out = [
     'digraph flow {',
-    `  graph [rankdir=${rankdir} bgcolor="transparent" nodesep=0.35 ranksep=0.45 pad=0.2];`,
+    `  graph [rankdir=${rankdir} bgcolor="transparent" nodesep=0.35 ranksep=0.45 pad=0.2${clusters.length ? ' compound=true' : ''}];`,
     '  node [shape=plain fontname="Helvetica" fontsize=11];',
     '  edge [color="#8a9099" arrowsize=0.7 penwidth=1.2];',
   ];
-  for (const n of nodes) {
+  const nodeLine = n => {
     const st = n.status || 'config';
     const fill = NODE_FILL[st] || NODE_FILL.Unknown;
     const border = NODE_BORDER[st] || NODE_BORDER.Unknown;
-    const pen = n.node === selected ? 3 : 1;
+    const pen = idOf(n) === selected ? 3 : 1;
     const rows = (n.lines || []).filter(Boolean)
       .map(l => `<TR><TD><FONT POINT-SIZE="9" COLOR="#3c4148">${hl(l)}</FONT></TD></TR>`).join('');
     const bar = n.progress ? stepBar(n.progress) : '';
@@ -424,43 +438,80 @@ function buildDot(nodes, edges, { rankdir = 'TB', selected, start = [] } = {}) {
     const waitTip = n.runsFlow ? `running flow ${n.runsFlow}` : 'waiting for a callback (yielded)';
     let tip = n.node + (n.status ? ' - ' + (st === 'Running Async' ? waitTip : n.status) : '');
     if (n.runsFlow) tip += ` (runs flow ${n.runsFlow}: click to open)`;
-    const marker = n.runsFlow
-      ? `<TR><TD><FONT POINT-SIZE="11" COLOR="${border}">⊞</FONT> <FONT POINT-SIZE="9" COLOR="#3c4148">${hl(n.runsFlow)}</FONT></TD></TR>` : '';
+    if (n.stepsFlow) tip += ` (each step runs flow ${n.stepsFlow})`;
+    const markerRow = (glyph, text) =>
+      `<TR><TD><FONT POINT-SIZE="11" COLOR="${border}">${glyph}</FONT> <FONT POINT-SIZE="9" COLOR="#3c4148">${hl(text)}</FONT></TD></TR>`;
+    const marker = n.runsFlow ? markerRow('⊞', n.runsFlow)
+      : n.stepsFlow ? markerRow('⦀', `each step: ${n.stepsFlow}`) : '';
     const inner = `<TABLE BORDER="${pen}" CELLBORDER="0" CELLSPACING="0" CELLPADDING="5" COLOR="${border}" BGCOLOR="${fill}" STYLE="${style}">`
       + `<TR><TD><B><FONT COLOR="#191919">${hl(n.node)}</FONT></B></TD></TR>${bar}${rows}${marker}</TABLE>`;
     /* a flow node: the same box inside a second border */
     const label = n.runsFlow
       ? `<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" COLOR="${border}" STYLE="${style}"><TR><TD>${inner}</TD></TR></TABLE>`
       : inner;
-    out.push(`  ${dq(n.node)} [tooltip=${dq(tip)} label=<${label}>];`);
-  }
+    return `${dq(idOf(n))} [tooltip=${dq(tip)} label=<${label}>];`;
+  };
+  /* nodes, each inside the expanded flow nodes (clusters) it is drawn in */
+  const inCluster = new Map(), subClusters = new Map();
+  const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  for (const n of nodes) add(inCluster, n.cluster || '', n);
+  for (const c of clusters) add(subClusters, c.parent || '', c);
+  const emit = (key, indent) => {
+    for (const n of inCluster.get(key) || []) out.push(indent + nodeLine(n));
+    for (const c of subClusters.get(key) || []) {
+      const st = c.status || 'config';
+      const border = NODE_BORDER[st] || NODE_BORDER.Unknown;
+      const rows = (c.lines || []).filter(Boolean)
+        .map(l => `<TR><TD ALIGN="LEFT"><FONT POINT-SIZE="9" COLOR="#3c4148">${hl(l)}</FONT></TD></TR>`).join('');
+      const head = `<TD ALIGN="LEFT">`
+        + `<FONT POINT-SIZE="11" COLOR="${border}">⊟</FONT> <B><FONT COLOR="#191919">${hl(c.node)}</FONT></B>`
+        + ` <FONT POINT-SIZE="9" COLOR="#3c4148">runs ${hl(c.flow)}${c.status ? ' - ' + hl(c.status) : ''}</FONT></TD>`;
+      out.push(`${indent}subgraph ${dq('cluster_' + c.key)} {`);
+      out.push(`${indent}  graph [label=<<TABLE BORDER="0" CELLSPACING="0" CELLPADDING="1"><TR>${head}</TR>${rows}</TABLE>>`
+        + ` labeljust=l fontname="Helvetica" fontsize=11 style="rounded${st === 'Running Async' ? ',dashed' : ''}" color="${border}" penwidth=1.5 bgcolor="#f7f8fa"];`);
+      emit(c.key, indent + '  ');
+      out.push(`${indent}}`);
+    }
+  };
+  emit('', '  ');
   /* on a run, an edge shows how far the run got: coloured by its parent's
    * outcome once the parent is done, faint while the parent is still pending
    * or running.  A flow definition (no status) keeps the plain edges. */
-  const statusOf = new Map(nodes.map(n => [n.node, n.status]));
-  const edgeAttrs = (parent, { dashed = false, tip = '' } = {}) => {
-    const a = [];
-    const st = statusOf.get(parent);
+  const byId = new Map(nodes.map(n => [idOf(n), n]));
+  const edgeAttrs = (parent, { dashed = false, tip = '', from, ltail, lhead, extra = '' } = {}) => {
+    const a = extra ? [extra] : [];
+    const name = from ? from.node : (byId.get(parent) || { node: parent }).node;
+    const st = from ? from.status : (byId.get(parent) || {}).status;
     if (st) {
       const done = EDGE_DONE[st];
       a.push(done ? `color="${done}" penwidth=1.6` : `color="${EDGE_WAITING}"`);
-      tip = [tip, done ? `${parent} ${st.toLowerCase()}` : `waiting for ${parent}`].filter(Boolean).join('; ');
+      tip = [tip, done ? `${name} ${st.toLowerCase()}` : `waiting for ${name}`].filter(Boolean).join('; ');
     }
     if (dashed) a.push('style=dashed');
     if (tip) a.push(`tooltip=${dq(tip)}`);
+    if (ltail) a.push(`ltail=${dq('cluster_' + ltail)}`);
+    if (lhead) a.push(`lhead=${dq('cluster_' + lhead)}`);
     return a.length ? ` [${a.join(' ')}]` : '';
   };
   for (const e of edges) {
     out.push(`  ${dq(e.parent)} -> ${dq(e.child)}${edgeAttrs(e.parent, {
-      dashed: e.continue_on_failure, tip: e.continue_on_failure ? 'continues on failure' : '' })};`);
+      dashed: e.continue_on_failure, tip: e.continue_on_failure ? 'continues on failure' : '',
+      from: e.from, ltail: e.ltail, lhead: e.lhead })};`);
   }
   if (nodes.length) {
     /* start feeds every node without a parent; every node without a child
      * feeds end */
-    const names = new Set(nodes.map(n => n.node));
-    const hasParent = new Set(), hasChild = new Set();
-    for (const e of edges) {
-      if (names.has(e.parent) && names.has(e.child)) { hasParent.add(e.child); hasChild.add(e.parent); }
+    let t = terminals;
+    if (!t) {
+      const ids = new Set(nodes.map(idOf));
+      const hasParent = new Set(), hasChild = new Set();
+      for (const e of edges) {
+        if (ids.has(e.parent) && ids.has(e.child)) { hasParent.add(e.child); hasChild.add(e.parent); }
+      }
+      t = {
+        starts: [...ids].filter(i => !hasParent.has(i)).map(id => ({ id })),
+        ends: [...ids].filter(i => !hasChild.has(i)).map(id => ({ id })),
+      };
     }
     /* markers, not routines: white ovals, whatever the run's state */
     const marker = (id, lines, rank) => {
@@ -472,16 +523,136 @@ function buildDot(nodes, edges, { rankdir = 'TB', selected, start = [] } = {}) {
     };
     marker(START_ID, ['start', ...start], 'min');
     marker(END_ID, ['end'], 'max');
-    const term = '[color="#b5bac2" arrowsize=0.6]';
-    const termAttrs = n => statusOf.get(n) ? edgeAttrs(n).replace(/^ \[/, ' [arrowsize=0.6 ') : ` ${term}`;
-    for (const n of nodes) {
-      if (!hasParent.has(n.node)) out.push(`  ${dq(START_ID)} -> ${dq(n.node)} ${term};`);
-      if (!hasChild.has(n.node)) out.push(`  ${dq(n.node)} -> ${dq(END_ID)}${termAttrs(n.node)};`);
+    const term = 'color="#b5bac2" arrowsize=0.6';
+    const cl = (k, v) => v ? ` ${k}=${dq('cluster_' + v)}` : '';
+    for (const s of t.starts) out.push(`  ${dq(START_ID)} -> ${dq(s.id)} [${term}${cl('lhead', s.lhead)}];`);
+    for (const e of t.ends) {
+      const st = e.from ? e.from.status : (byId.get(e.id) || {}).status;
+      out.push(`  ${dq(e.id)} -> ${dq(END_ID)}${st
+        ? edgeAttrs(e.id, { from: e.from, ltail: e.ltail, extra: 'arrowsize=0.6' })
+        : ` [${term}${cl('ltail', e.ltail)}]`};`);
     }
   }
   out.push('}');
   return out.join('\n');
 }
+
+/* separates the parts of the key of a node drawn inside an expanded flow
+ * node (flow node › node); not expected in node names */
+const KEY_SEP = ' › ';
+
+/* Expand flow nodes in place.  graph: {nodes, edges}, in buildDot's form;
+ * expanded: Map of flow node key -> {nodes, edges, lines} of the flow (or the
+ * run) the node runs.  A top level node's key is its name; a node drawn
+ * inside an expanded flow node is keyed by its path (outer › inner).
+ * An expanded node becomes a cluster of its flow's nodes, entered through
+ * its first root and left through its first leaf (lhead / ltail, so the
+ * edges stop at the cluster's border).  Returns buildDot's nodes and edges,
+ * and its clusters and terminals options.
+ */
+function expandGraph({ nodes, edges }, expanded = new Map()) {
+  const outNodes = [], outEdges = [], clusters = [];
+  const level = (nodes, edges, prefix, cluster) => {
+    const entry = new Map(), exit = new Map();
+    for (const n of nodes) {
+      const key = prefix + n.node;
+      const sub = n.runsFlow && expanded.get(key);
+      if (sub && sub.nodes.length) {
+        clusters.push({ key, parent: cluster, node: n.node, flow: n.runsFlow, status: n.status, lines: sub.lines });
+        const t = level(sub.nodes, sub.edges, key + KEY_SEP, key);
+        entry.set(n.node, { id: t.starts[0].id, lhead: key });
+        exit.set(n.node, { id: t.ends[0].id, ltail: key, from: { node: n.node, status: n.status } });
+      } else {
+        outNodes.push({ ...n, id: key, cluster });
+        entry.set(n.node, { id: key });
+        exit.set(n.node, { id: key });
+      }
+    }
+    const hasParent = new Set(), hasChild = new Set();
+    for (const e of edges) {
+      const s = exit.get(e.parent), t = entry.get(e.child);
+      if (!s || !t) continue;
+      hasParent.add(e.child);
+      hasChild.add(e.parent);
+      outEdges.push({ parent: s.id, child: t.id, continue_on_failure: e.continue_on_failure,
+        ltail: s.ltail, lhead: t.lhead, from: s.from });
+    }
+    return {
+      starts: nodes.filter(n => !hasParent.has(n.node)).map(n => entry.get(n.node)),
+      ends: nodes.filter(n => !hasChild.has(n.node)).map(n => exit.get(n.node)),
+    };
+  };
+  const terminals = level(nodes, edges, '', undefined);
+  return { nodes: outNodes, edges: outEdges, clusters, terminals };
+}
+
+/* graph nodes of a run (flow_run_nodes rows), in buildDot's form */
+function runGraphNodes(nodes) {
+  return nodes.map(n => n.node_to_flow ? {
+    /* runs a flow: progress is the child run's nodes */
+    node: n.node, status: n.status, runsFlow: n.node_to_flow, childRun: n.child_flow_id,
+    progress: n.child_flow_id ? {
+      finished: n.child_finished, failed: n.child_failed,
+      running: n.child_running, yielded: n.child_yielded,
+      pending: n.child_nodes - n.child_finished - n.child_failed - n.child_running - n.child_yielded,
+    } : null,
+    lines: [n.target,
+      n.child_flow_id ? `run #${n.child_flow_id}: ${n.child_finished}/${n.child_nodes} nodes done${n.child_failed ? `, ${n.child_failed} failed` : ''}` : null,
+      n.run_time || null],
+  } : ({
+    node: n.node, status: n.status, stepsFlow: n.steps_to_flow || undefined,
+    /* steps_yielded (absent on older libraries) is the part of steps_running waiting
+     * for a callback */
+    progress: n.steps > 0 ? {
+      finished: n.steps_finished, failed: n.steps_failed,
+      running: n.steps_running - (n.steps_yielded || 0), yielded: n.steps_yielded || 0,
+      pending: n.steps - n.steps_finished - n.steps_failed - n.steps_running,
+    } : null,
+    lines: [n.target,
+      n.steps > 0 ? `steps: ${n.steps_finished}/${n.steps} done${n.steps_failed ? `, ${n.steps_failed} failed` : ''}${n.steps_running - (n.steps_yielded || 0) ? `, ${n.steps_running - (n.steps_yielded || 0)} running` : ''}${n.steps_yielded ? `, ${n.steps_yielded} waiting` : ''}` : null,
+      n.run_time || null],
+  }));
+}
+
+/* the graph of the flow a flow node runs, to expand the node: its run, or
+ * the flow's configuration while there is no run yet (one round trip) */
+async function childGraph(flow, runId) {
+  if (runId) {
+    const [nodes, deps] = await Promise.all([
+      api.get('flow_run_nodes', { flow_id: 'eq.' + runId, order: 'node' }),
+      api.get('flow_run_dependencies', { flow_id: 'eq.' + runId }),
+    ]);
+    return { nodes: runGraphNodes(nodes), edges: deps, lines: [`run #${runId}`], runId, flow };
+  }
+  const cfg = await api.rpcGet('flow_config', { _flow: flow });
+  /* runId null: a flow node of a run, whose child run has not started */
+  return { ...configGraphData(cfg), lines: runId === null ? ['not started'] : [], flow };
+}
+
+/* load the graphs of the flows that flow nodes run, to expand them all,
+ * nested ones included (configure_flow rejects cycles).  nodes: graph nodes
+ * (runsFlow, childRun) */
+async function loadExpanded(nodes, prefix = '', into = new Map()) {
+  await Promise.all(nodes.filter(n => n.runsFlow).map(async n => {
+    const key = prefix + n.node;
+    try {
+      const sub = await childGraph(n.runsFlow, n.childRun);
+      into.set(key, sub);
+      await loadExpanded(sub.nodes, key + KEY_SEP, into);
+    } catch (e) { toast(e.message, true); }
+  }));
+  return into;
+}
+
+/* expand flow nodes in the graphs: a setting, kept like the layout */
+const expandFlows = {
+  get: () => { try { return localStorage.getItem('pgflow.expandFlows') === '1'; } catch { return false; } },
+  set: v => { try { localStorage.setItem('pgflow.expandFlows', v ? '1' : '0'); } catch { /* not kept */ } },
+  label: v => v ? 'Collapse flows' : 'Expand flows',
+};
+
+/* the expanded flow node a graph node id is drawn in ('' at the top) */
+const clusterOf = id => id.includes(KEY_SEP) ? id.slice(0, id.lastIndexOf(KEY_SEP)) : '';
 
 /* natural size of a viz.js svg in CSS px (graphviz emits pt) */
 function svgNaturalSize(svg) {
@@ -662,6 +833,38 @@ async function pickRankdir(container, nodes, edges, opts = {}) {
 const LAYOUT_LABEL = { auto: 'Layout: auto', TB: 'Layout: top-down', LR: 'Layout: left-right' };
 const LAYOUT_NEXT = { auto: 'TB', TB: 'LR', LR: 'auto' };
 
+/* Graphviz misplaces the arrowhead of an edge that ends at a cluster's
+ * border (lhead, an edge into an expanded flow node): the line is clipped to
+ * the border, but the arrowhead is left short of it, small and skewed.  Draw
+ * such an arrowhead again, with its tip at the end of the line.  A well
+ * placed arrowhead's base is at the end of its line (the line stops where
+ * the arrowhead starts).  The svg must be in the document (path lengths).
+ */
+function fixClusterArrows(svg) {
+  for (const g of $$('g.edge', svg)) {
+    const path = $('path', g), head = $('polygon', g);
+    if (!path || !head) continue;
+    const pts = head.getAttribute('points').trim().split(/\s+/).map(p => p.split(',').map(Number));
+    if (pts.length < 3) continue;
+    const len = path.getTotalLength();
+    const end = path.getPointAtLength(len);
+    const base = [(pts[0][0] + pts[2][0]) / 2, (pts[0][1] + pts[2][1]) / 2];
+    if (Math.hypot(base[0] - end.x, base[1] - end.y) < 1) continue;
+    /* the line's direction at its end */
+    const back = path.getPointAtLength(Math.max(0, len - 2));
+    const d = Math.hypot(end.x - back.x, end.y - back.y);
+    if (!d) continue;
+    const ux = (end.x - back.x) / d, uy = (end.y - back.y) / d;
+    /* Graphviz's normal arrow: 10 x arrowsize long, 0.35 of that wide on
+     * each side; arrowsize is 0.7 (0.6 from start) */
+    const size = $('title', g).textContent.startsWith(START_ID) ? 6 : 7;
+    const bx = end.x - ux * size, by = end.y - uy * size, w = size * 0.35;
+    const p = (x, y) => `${x.toFixed(2)},${y.toFixed(2)}`;
+    head.setAttribute('points', [p(bx - uy * w, by + ux * w), p(end.x, end.y),
+      p(bx + uy * w, by - ux * w), p(bx - uy * w, by + ux * w)].join(' '));
+  }
+}
+
 /* Render dot into a pan/zoom viewer.  Pass { resetView: true } when the graph
  * changes shape in a way that makes the old position meaningless (layout
  * direction changed, a different graph).
@@ -675,6 +878,7 @@ async function renderGraph(container, dot, onNodeClick, { resetView = false } = 
     const svg = v.renderSVGElement(dot);
     stage.innerHTML = '';
     stage.appendChild(svg);
+    fixClusterArrows(svg);
     applyView(container);
     if (onNodeClick) {
       $$('g.node', svg).forEach(g => {
@@ -695,7 +899,8 @@ function graphLegend(run = true) {
   const label = { 'Running Async': 'Waiting (yielded)' };
   return `<div class="legend">${items.map(s =>
     `<span><i style="background:${NODE_FILL[s]};border-color:${NODE_BORDER[s]}${s === 'Running Async' ? ';border-style:dashed' : ''}"></i>${label[s] || s}</span>`).join('')}
-    <span><i style="background:#fff;border-color:#8a9099;outline:1px solid #8a9099;outline-offset:1px"></i>flow node (click to open)</span>
+    <span><i style="background:#fff;border-color:#8a9099;outline:1px solid #8a9099;outline-offset:1px"></i>⊞ flow node</span>
+    <span>⦀ steps run a flow</span>
     <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5"></line></svg>stop on failure</span>
     <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#8a9099" stroke-width="1.5" stroke-dasharray="4 3"></line></svg>continue on failure</span></div>`;
 }
@@ -1180,6 +1385,7 @@ async function pageRun(id) {
     rankdir: localStorage.getItem('pgflow.rankdir') || 'auto',
     taskStatus: '',
     tab: 'nodes',
+    expand: expandFlows.get(),   /* flow nodes drawn expanded */
   };
 
   /* layout: side column (summary, arguments) | graph above a tabbed
@@ -1196,6 +1402,7 @@ async function pageRun(id) {
           <div class="scroll"><pre id="args"></pre><div id="children"></div></div></div>
       </div>
       <div class="card fill"><h2>Graph<span class="grow"></span><span class="graph-tools">
+        <button class="small" id="expand" hidden>${expandFlows.label(view.expand)}</button>
         <button class="small" id="orient">${LAYOUT_LABEL[view.rankdir] || 'Layout'}</button>
         <button class="small" id="dot">Library graphviz</button></span></h2>
         <div class="graph" id="graph"></div>${graphLegend()}</div>
@@ -1220,11 +1427,21 @@ async function pageRun(id) {
   $$('.tabs button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
   /* picking a node (graph or table) shows that node's tasks */
   const selectNode = node => { view.selected = node; showTab('tasks'); load(true); };
-  /* graph click: a flow node opens its child run, once there is one */
-  const clickNode = node => {
-    const n = nodesCache.find(x => x.node === node);
-    if (n && n.child_flow_id) { location.hash = `#/runs/${n.child_flow_id}`; return; }
-    selectNode(node);
+  /* graph click: a flow node opens its child run, once there is one; a node
+   * inside an expanded flow node opens the run it is in */
+  const clickNode = id => {
+    const g = graphData && graphData.shown.nodes.find(x => x.id === id);
+    if (g && g.childRun) { location.hash = `#/runs/${g.childRun}`; return; }
+    const sub = graphData && graphData.expanded.get(clusterOf(id));
+    if (sub) { location.hash = sub.runId ? `#/runs/${sub.runId}` : `#/flows/${encodeURIComponent(sub.flow)}`; return; }
+    selectNode(id);
+  };
+  /* expand / collapse the flow nodes: reloads the run, and its child runs */
+  $('#expand').onclick = () => {
+    view.expand = !view.expand;
+    expandFlows.set(view.expand);
+    $('#expand').textContent = expandFlows.label(view.expand);
+    load(true);
   };
 
   $('#orient').onclick = () => {
@@ -1247,8 +1464,8 @@ async function pageRun(id) {
   /* draw (or just re-size) the graph from the last loaded data */
   const drawGraph = async (force = false, resetView = false) => {
     if (!graphData) return;
-    const { gnodes, deps } = graphData;
-    const ends = { start: [`${run.flow} #${run.flow_id}`] };
+    const g = graphData.shown;
+    const ends = { start: [`${run.flow} #${run.flow_id}`], clusters: g.clusters, terminals: g.terminals };
     const container = $('#graph');
     panZoom(container); /* sets up the viewport so the layout can be sized to it */
     /* in auto layout, keep the current direction once the user has panned or
@@ -1256,9 +1473,9 @@ async function pageRun(id) {
      */
     const keep = view.rankdir === 'auto' && container._pz.user && view.autoDir;
     const dir = view.rankdir === 'auto'
-      ? (keep ? view.autoDir : (view.autoDir = await pickRankdir(container, gnodes, deps, ends)))
+      ? (keep ? view.autoDir : (view.autoDir = await pickRankdir(container, g.nodes, g.edges, ends)))
       : view.rankdir;
-    const dot = buildDot(gnodes, deps, { ...ends, rankdir: dir, selected: view.selected });
+    const dot = buildDot(g.nodes, g.edges, { ...ends, rankdir: dir, selected: view.selected });
     if (force || dot !== lastGraphKey) {
       lastGraphKey = dot;
       await renderGraph(container, dot, clickNode, { resetView });
@@ -1373,31 +1590,10 @@ async function pageRun(id) {
       $('#children').innerHTML = children.length ? `<h2 style="margin-top:12px">Child flows (${children.length})</h2>` +
         children.map(c => `<a href="#/runs/${c.flow_id}">#${c.flow_id}</a> ${badge(c.status)}`).join(' ') : '';
 
-      const gnodes = nodes.map(n => n.node_to_flow ? {
-        /* runs a flow: progress is the child run's nodes */
-        node: n.node, status: n.status, runsFlow: n.node_to_flow,
-        progress: n.child_flow_id ? {
-          finished: n.child_finished, failed: n.child_failed,
-          running: n.child_running, yielded: n.child_yielded,
-          pending: n.child_nodes - n.child_finished - n.child_failed - n.child_running - n.child_yielded,
-        } : null,
-        lines: [n.target,
-          n.child_flow_id ? `run #${n.child_flow_id}: ${n.child_finished}/${n.child_nodes} nodes done${n.child_failed ? `, ${n.child_failed} failed` : ''}` : null,
-          n.run_time || null],
-      } : ({
-        node: n.node, status: n.status,
-        /* steps_yielded (absent on older libraries) is the part of steps_running waiting
-         * for a callback */
-        progress: n.steps > 0 ? {
-          finished: n.steps_finished, failed: n.steps_failed,
-          running: n.steps_running - (n.steps_yielded || 0), yielded: n.steps_yielded || 0,
-          pending: n.steps - n.steps_finished - n.steps_failed - n.steps_running,
-        } : null,
-        lines: [n.target,
-          n.steps > 0 ? `steps: ${n.steps_finished}/${n.steps} done${n.steps_failed ? `, ${n.steps_failed} failed` : ''}${n.steps_running - (n.steps_yielded || 0) ? `, ${n.steps_running - (n.steps_yielded || 0)} running` : ''}${n.steps_yielded ? `, ${n.steps_yielded} waiting` : ''}` : null,
-          n.run_time || null],
-      }));
-      graphData = { gnodes, deps };
+      const gnodes = runGraphNodes(nodes);
+      $('#expand').hidden = !gnodes.some(n => n.runsFlow);
+      const expanded = view.expand ? await loadExpanded(gnodes) : new Map();
+      graphData = { expanded, shown: expandGraph({ nodes: gnodes, edges: deps }, expanded) };
       await drawGraph(force);
 
       $('#nodes').innerHTML = table(nodes, [
@@ -1461,7 +1657,8 @@ async function pageFlows() {
 
   const load = async () => {
     try {
-      const rows = await api.get('flow_configs', { order: 'flow' });
+      /* most recently run first (likely the interesting ones), then by name */
+      const rows = await api.get('flow_configs', { order: 'last_execution_time.desc.nullslast,flow' });
       const top = $('#list').scrollTop;
       $('#list').innerHTML = table(rows, [
         { label: 'Flow', render: r => `<a href="#/flows/${encodeURIComponent(r.flow)}"><b>${esc(r.flow)}</b></a>` },
@@ -1489,9 +1686,9 @@ function configGraphData(cfg) {
       n.routine || n.node_routine ? `routine: ${n.node_routine || n.routine}` : null,
       n.step_routine ? `steps: ${n.step_routine}` : null,
       n.steps && n.steps.length ? `${n.steps.length} static step(s)` : null,
-      n.steps_to_flow ? `steps -> flow ${n.steps_to_flow}` : null,
       n.empty ? 'empty node' : null],
     runsFlow: n.node_to_flow || undefined,
+    stepsFlow: n.steps_to_flow || undefined,
   }));
   const edges = [];
   for (const n of cfg.nodes || []) {
@@ -1603,7 +1800,7 @@ async function pageFlow(name) {
   app().classList.add('fit');
   app().innerHTML = head(name, `<span class="actions">${btns.join('')}</span>`, '<a href="#/flows">Flows</a>') + `
     <div class="flow-grid fit-body">
-      <div class="card fill flow-graph"><h2>Dependency graph<span class="grow"></span><button class="small" id="orient">Rotate</button></h2><div class="graph" id="graph"></div>${graphLegend(false)}</div>
+      <div class="card fill flow-graph"><h2>Dependency graph<span class="grow"></span><button class="small" id="expand" hidden></button> <button class="small" id="orient">Rotate</button></h2><div class="graph" id="graph"></div>${graphLegend(false)}</div>
       <div class="card fill flow-tabs"><h2><span class="tabs">
           <button data-tab="nodes" class="on">Nodes<span class="n" id="n-nodes"></span></button>
           <button data-tab="runs">Recent runs</button></span>
@@ -1683,12 +1880,26 @@ async function pageFlow(name) {
   let rankdir = localStorage.getItem('pgflow.rankdir') === 'LR' ? 'LR' : 'TB';
   let selected = null;
   const g = configGraphData(cfg);
-  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(g.nodes, g.edges, { rankdir, selected, start: [name] }), n => {
-    /* a flow node opens the flow it runs */
-    const cn = (cfg.nodes || []).find(x => x.node === n);
-    if (cn && cn.node_to_flow) { location.hash = `#/flows/${encodeURIComponent(cn.node_to_flow)}`; return; }
-    selected = n; draw(); highlight();
+  /* flow nodes drawn expanded: the graphs of the flows they run */
+  let expand = expandFlows.get(), expanded = new Map(), shown = expandGraph(g);
+  const draw = (resetView = false) => renderGraph($('#graph'), buildDot(shown.nodes, shown.edges,
+    { rankdir, selected, start: [name], clusters: shown.clusters, terminals: shown.terminals }), id => {
+    /* a flow node opens the flow it runs; a node inside an expanded flow node
+     * opens the flow it is in */
+    const n = shown.nodes.find(x => x.id === id);
+    if (n && n.runsFlow) { location.hash = `#/flows/${encodeURIComponent(n.runsFlow)}`; return; }
+    const sub = expanded.get(clusterOf(id));
+    if (sub) { location.hash = `#/flows/${encodeURIComponent(sub.flow)}`; return; }
+    selected = id; draw(); highlight();
   }, { resetView });
+  const setExpand = async () => {
+    $('#expand').textContent = expandFlows.label(expand);
+    expanded = expand ? await loadExpanded(g.nodes) : new Map();
+    shown = expandGraph(g, expanded);
+  };
+  $('#expand').hidden = !g.nodes.some(n => n.runsFlow);
+  $('#expand').onclick = async () => { expand = !expand; expandFlows.set(expand); await setExpand(); draw(true); };
+  await setExpand();
   $('#orient').onclick = () => { rankdir = rankdir === 'TB' ? 'LR' : 'TB'; localStorage.setItem('pgflow.rankdir', rankdir); draw(true); };
   draw();
 
