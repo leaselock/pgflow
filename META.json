@@ -1,5 +1,5 @@
 {
-  "name": "pgflow",
+  "name": "flow",
   "abstract": "Orchestrate PostgreSQL commands through a dependency graph (DAG)",
   "description": "A workflow engine written in SQL, on top of pgasync: stored procedures run as the nodes of a DAG configured with JSON, on any database pgasync can reach. Fan-out steps, child flows, failure handling per dependency, argument schemas, priorities, timeouts, sensors, cancel and restart.",
   "version": "3.0.0",

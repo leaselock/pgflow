@@ -325,11 +325,11 @@ psql -d appdb -f ../async/dist/scripts/async_client_full.sql -f dist/scripts/flo
 
 ### 5. As extensions (self-managed servers)
 
-Both libraries are on PGXN ([pgasync](https://pgxn.org/dist/pgasync/),
-[pgflow](https://pgxn.org/dist/pgflow/)).
+Both libraries are on PGXN ([async](https://pgxn.org/dist/async/),
+[flow](https://pgxn.org/dist/flow/)).
 
 ```sh
-pgxn install pgasync && pgxn install pgflow      # from PGXN, or from checkouts:
+pgxn install async && pgxn install flow          # from PGXN, or from checkouts:
 make -C ../async install && make install         # PG_CONFIG=... if needed
 ```
 
