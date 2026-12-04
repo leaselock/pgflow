@@ -255,6 +255,7 @@ if wants flows; then
       'demo.stress_dag_deep|{}' \
       'demo.stress_step_fanout|{"steps": 2000}' \
       'demo.stress_async_insert|{"rows": 5000}' \
+      'demo.stress_async_finish|{"tasks": 5000, "finishers": 2}' \
       'demo.stress_queue|{"tasks": 5000, "consumers": 2, "mode": "ack"}' \
       'demo.stress_queue|{"tasks": 5000, "consumers": 2, "mode": "fetch"}' \
       'demo.stress_subflows|{"children": 20}' \

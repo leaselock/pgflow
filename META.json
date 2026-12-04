@@ -2,7 +2,7 @@
   "name": "flow",
   "abstract": "Orchestrate PostgreSQL commands through a dependency graph (DAG)",
   "description": "A workflow engine written in SQL, on top of pgasync: stored procedures run as the nodes of a DAG configured with JSON, on any database pgasync can reach. Fan-out steps, child flows, failure handling per dependency, argument schemas, priorities, timeouts, sensors, cancel and restart.",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "maintainer": ["Merlin Moncure"],
   "license": "bsd",
   "provides": {
@@ -10,20 +10,20 @@
       "abstract": "pgflow server library: the flow engine",
       "file": "dist/extension/server/flow--3.0.sql",
       "docfile": "README.md",
-      "version": "3.0.0"
+      "version": "3.1.0"
     },
     "flow_client": {
       "abstract": "pgflow client library: callbacks and flow control from other databases",
       "file": "dist/extension/client/flow_client--3.0.sql",
       "docfile": "README.md",
-      "version": "3.0.0"
+      "version": "3.1.0"
     }
   },
   "prereqs": {
     "runtime": {
       "requires": {
         "PostgreSQL": "16.0.0",
-        "async": "4.0.0",
+        "async": "5.0.0",
         "plpgsql": 0
       },
       "recommends": {

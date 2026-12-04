@@ -1322,7 +1322,7 @@ $$ LANGUAGE PLPGSQL STABLE;
 /* the installed version: keep this the last statement in the file.
  * dist/build.sh reads the version from this line.
  */
-UPDATE flow.control SET version = '3.0';
+UPDATE flow.control SET version = '3.1';
 /* extends async.sql into dependency chain processing and directly interacts
  * with its structures.
  */
@@ -2316,7 +2316,7 @@ CREATE OR REPLACE PROCEDURE flow.async_startup() AS
 $$
 DECLARE
   /* pgasync major versions this flow release works with */
-  _supported_async INT[] := ARRAY[1, 2, 3, 4];
+  _supported_async INT[] := ARRAY[1, 2, 3, 4, 5];
   _async_version TEXT := (SELECT version FROM async.client_control);
 BEGIN
   IF NOT split_part(_async_version, '.', 1)::INT = ANY(_supported_async)

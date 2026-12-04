@@ -1,5 +1,5 @@
 comment = 'Client library for flow automation framework'
-default_version = '3.0'
+default_version = '3.1'
 requires = 'async_client'
 # the scripts name their schemas, so the objects can't move
 relocatable = false

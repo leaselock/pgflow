@@ -336,7 +336,7 @@ PostgREST, the web console and, if it's missing, the console API
 (`sql/pgflow_api.sql`). That takes three separate steps, each done by whoever
 is responsible for it:
 
-1. **Libraries** (their own deploy): pgasync 4.x and pgflow 2.x in the
+1. **Libraries** (their own deploy): pgasync 5.x and pgflow 2.x in the
    database. The console API checks the versions and refuses older ones.
 2. **Roles, once per server** (whoever administers roles; needs
    `CREATEROLE`, on RDS the master user). The console's five roles

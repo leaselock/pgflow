@@ -1322,4 +1322,4 @@ $$ LANGUAGE PLPGSQL STABLE;
 /* the installed version: keep this the last statement in the file.
  * dist/build.sh reads the version from this line.
  */
-UPDATE flow.control SET version = '3.0';
+UPDATE flow.control SET version = '3.1';

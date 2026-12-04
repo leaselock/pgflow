@@ -991,7 +991,7 @@ CREATE OR REPLACE PROCEDURE flow.async_startup() AS
 $$
 DECLARE
   /* pgasync major versions this flow release works with */
-  _supported_async INT[] := ARRAY[1, 2, 3, 4];
+  _supported_async INT[] := ARRAY[1, 2, 3, 4, 5];
   _async_version TEXT := (SELECT version FROM async.client_control);
 BEGIN
   IF NOT split_part(_async_version, '.', 1)::INT = ANY(_supported_async)

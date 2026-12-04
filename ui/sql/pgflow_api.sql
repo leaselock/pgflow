@@ -36,9 +36,10 @@
 
 \set ON_ERROR_STOP 1
 
-/* The API is built on pgasync 4.x and pgflow 2.x (version stamps, argument
- * schemas, synchronous_commit, pgasync's task counts, ...).  Refuse cleanly
- * on older libraries rather than failing partway through.
+/* The API is built on pgasync 5.x and pgflow 2.x (version stamps, argument
+ * schemas, synchronous_commit, pgasync's task counts, finish requests kept
+ * out of async.task, ...).  Refuse cleanly on older libraries rather than
+ * failing partway through.
  */
 DO
 $version_check$
@@ -57,10 +58,10 @@ BEGIN
     SELECT COALESCE(version, '1.0') INTO _flow FROM flow.control;
   END IF;
 
-  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 4
+  IF split_part(COALESCE(_async, '1.0'), '.', 1)::INT < 5
     OR split_part(_flow, '.', 1)::INT < 2
   THEN
-    RAISE EXCEPTION 'pgflow_api needs pgasync 4.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
+    RAISE EXCEPTION 'pgflow_api needs pgasync 5.x and pgflow 2.x; this database has pgasync % and pgflow %: upgrade the libraries first',
       COALESCE(_async, '1.0'), _flow;
   END IF;
 END;
@@ -480,7 +481,6 @@ CREATE OR REPLACE VIEW pgflow_api.targets AS
         FROM async.task_running q
         WHERE
           async.task_execution_state(q) = 'READY'
-          AND COALESCE(q.source, '') != 'async.finish'
           AND q.concurrency_pool = t.target
         LIMIT 10001
       ) x
@@ -596,7 +596,6 @@ CREATE OR REPLACE VIEW pgflow_api.concurrency_pools AS
         FROM async.task_running r
         WHERE
           async.task_execution_state(r) = 'READY'
-          AND COALESCE(r.source, '') != 'async.finish'
           AND r.concurrency_pool = p.concurrency_pool
         LIMIT 10001
       ) x
@@ -644,7 +643,6 @@ CREATE OR REPLACE VIEW pgflow_api.pool_summary AS
         FROM async.task_running r
         WHERE
           async.task_execution_state(r) = 'READY'
-          AND COALESCE(r.source, '') != 'async.finish'
           AND r.concurrency_pool = pt.concurrency_pool
       ) AS waiting
     FROM async.concurrency_pool_tracker pt
@@ -667,7 +665,6 @@ CREATE OR REPLACE VIEW pgflow_api.pool_summary AS
       FROM async.task_running r
       WHERE
         async.task_execution_state(r) = 'READY'
-        AND COALESCE(r.source, '') != 'async.finish'
         AND r.concurrency_pool = p.concurrency_pool
       LIMIT 10001
     ) x
@@ -721,7 +718,6 @@ $$
       FROM async.task_running t
       WHERE
         async.task_execution_state(t) = 'READY'
-        AND COALESCE(t.source, '') != 'async.finish'
         AND t.concurrency_pool = _pool
       ORDER BY t.priority, t.entered
       LIMIT _limit
@@ -1108,7 +1104,6 @@ CREATE OR REPLACE VIEW pgflow_api.dashboard AS
         FROM async.task_running q
         WHERE
           async.task_execution_state(q) = 'READY'
-          AND COALESCE(q.source, '') != 'async.finish'
         LIMIT 100001
       ) x
     ) AS tasks_pending,

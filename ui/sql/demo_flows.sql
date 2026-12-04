@@ -1230,6 +1230,184 @@ END;
 $cfg$ LANGUAGE plpgsql;
 
 
+/* --- stress_async_finish ----------------------------------------------------
+ * stress_async_select for asynchronous finish: N tasks on DEMO_ASYNC, each
+ * doing the least an asynchronous task can, announcing itself in an inbox as
+ * a request to an outside service would.  Finisher sessions, running outside
+ * the orchestrator like the services' callbacks, take tasks from the inbox
+ * and finish each with its own async.finish() call and commit.  So every
+ * task's completion goes through async.finish() from another session, which
+ * is what this measures; and a callback can arrive before the orchestrator
+ * has seen its task yield, which production sees too.
+ *   tasks (100000), finishers (4), priority (0)
+ */
+CREATE TABLE IF NOT EXISTS demo.saf_inbox
+(
+  batch TEXT NOT NULL,
+  task_id BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS saf_inbox_batch_idx ON demo.saf_inbox(batch);
+
+/* a finisher: one top-level CALL per finisher task (on DEMO_WIDE, not SELF,
+ * so long-running finishers don't hold the slots flow's own nodes need), so
+ * it can commit after every finish.  Runs until the batch has drained.
+ * Commits with synchronous_commit off (transaction-local: the worker
+ * connection is reused for other tasks), so the finishers' own commit
+ * flushes don't cap the rate: what's measured is the orchestrator.
+ */
+CREATE OR REPLACE PROCEDURE demo.saf_finisher(_batch TEXT) AS
+$$
+DECLARE
+  _id BIGINT;
+  _ids BIGINT[];
+BEGIN
+  LOOP
+    WITH taken AS
+    (
+      DELETE FROM demo.saf_inbox
+      WHERE ctid IN (
+        SELECT ctid FROM demo.saf_inbox
+        WHERE batch = _batch
+        LIMIT 100
+        FOR UPDATE SKIP LOCKED)
+      RETURNING task_id
+    )
+    SELECT array_agg(task_id) INTO _ids FROM taken;
+
+    IF _ids IS NULL
+    THEN
+      COMMIT;
+
+      EXIT WHEN NOT EXISTS (
+        SELECT 1 FROM async.task_running
+        WHERE task_data->>'demo_batch' = _batch);
+
+      PERFORM pg_sleep(0.01);
+      CONTINUE;
+    END IF;
+
+    COMMIT;
+
+    FOREACH _id IN ARRAY _ids
+    LOOP
+      PERFORM set_config('synchronous_commit', 'off', true);
+      PERFORM async.finish(array[_id], 'FINISHED', NULL);
+      COMMIT;
+    END LOOP;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.saf_push(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tasks BIGINT := demo.arg_int(_args, 'tasks', 100000);
+  _finishers INT := demo.arg_int(_args, 'finishers', 4);
+  _priority INT := demo.arg_int(_args, 'priority', 0);
+  _batch TEXT := 'saf-' || _args.flow_id;
+  _chunk BIGINT := 10000;
+  _lo BIGINT := 0;
+BEGIN
+  PERFORM async.push_tasks(
+    array_agg(async.task(
+      format('CALL demo.saf_finisher(%L)', _batch),
+      'DEMO_WIDE',
+      jsonb_build_object('demo_batch', _batch || '-finishers'),
+      _priority)),
+    _source := 'demo.stress_async_finish')
+  FROM generate_series(1, _finishers);
+
+  WHILE _lo < _tasks
+  LOOP
+    PERFORM async.push_tasks(
+      array_agg(async.task(
+        format(
+          'INSERT INTO demo.saf_inbox VALUES (%L, ##flow.TASK_ID##)', _batch),
+        'DEMO_ASYNC',
+        jsonb_build_object('demo_batch', _batch),
+        _priority)),
+      _source := 'demo.stress_async_finish')
+    FROM generate_series(_lo + 1, least(_lo + _chunk, _tasks));
+
+    _lo := _lo + _chunk;
+  END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+/* sensor: defer until the batch and its finishers have drained */
+CREATE OR REPLACE PROCEDURE demo.saf_wait(_args flow.callback_arguments_t) AS
+$$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM async.task_running
+    WHERE task_data->>'demo_batch' IN (
+      'saf-' || _args.flow_id, 'saf-' || _args.flow_id || '-finishers'))
+  THEN
+    CALL flow.defer(_args, '1 second');
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+/* every task must have finished without failing */
+CREATE OR REPLACE PROCEDURE demo.saf_verify(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _tasks BIGINT := demo.arg_int(_args, 'tasks', 100000);
+  _batch TEXT := 'saf-' || _args.flow_id;
+  _done BIGINT;
+  _failed BIGINT;
+  _waited INT := 0;
+BEGIN
+  CALL demo.await_batch(_batch, _waited);
+
+  SELECT count(*), count(*) FILTER (WHERE failed) INTO _done, _failed
+  FROM async.task
+  WHERE task_data->>'demo_batch' = _batch;
+
+  CALL demo.record_stress(_args, _batch,
+    format('%s of %s asynchronous-finish tasks finished by %s outside finishers; %s%s',
+      _done - _failed, _tasks, demo.arg_int(_args, 'finishers', 4),
+      demo.push_rate(_batch),
+      CASE WHEN _waited > 0 THEN '; verify waited for drain' ELSE '' END));
+
+  IF _done != _tasks OR _failed > 0
+  THEN
+    RAISE EXCEPTION 'demo: expected % asynchronous-finish tasks to finish, % did (% failed)',
+      _tasks, _done - _failed, _failed;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_stress_async_finish() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.stress_async_finish', $j$
+  {
+    "argument_schema": {
+      "type": "object",
+      "description": "async per-task overhead for asynchronous finish",
+      "properties": {
+        "tasks": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000, "description": "asynchronous-finish tasks to push"},
+        "finishers": {"type": "integer", "minimum": 1, "maximum": 30, "default": 4, "description": "outside sessions finishing them, one async.finish() and commit per task"},
+        "priority": {"type": "integer", "default": 0, "description": "async task priority (lower runs first)"}
+      },
+      "x-order": ["tasks", "finishers", "priority"],
+      "additionalProperties": false
+    },
+    "nodes": [
+      {"node": "demo.saf_push", "target": "SELF", "routine": "demo.saf_push"},
+      {"node": "demo.saf_wait", "target": "SELF", "routine": "demo.saf_wait",
+       "node_timeout": "30 minutes",
+       "dependencies": [{"parent": "demo.saf_push"}]},
+      {"node": "demo.saf_verify", "target": "SELF", "routine": "demo.saf_verify",
+       "dependencies": [{"parent": "demo.saf_wait"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
 /* --- stress_step_tree_select ------------------------------------------------
  * stress_step_tree with no work in the steps: the same 100 node, 10 level
  * tree and N dynamic steps, but every step calls demo.noop (PERFORM 0), the
@@ -3239,7 +3417,7 @@ BEGIN
     processed IS NOT NULL
     AND source IN (
       'demo.stress_async_raw', 'demo.stress_async_insert', 'demo.stress_async_select',
-      'demo.stress_queue');
+      'demo.stress_async_finish', 'demo.stress_queue');
 
   GET DIAGNOSTICS _n = ROW_COUNT;
   PERFORM async.log(format('demo cleanup: removed %s finished demo batch tasks', _n));
@@ -3380,6 +3558,9 @@ VALUES
   ('demo.stress_async_select', 'stress: async',
    'async per-task overhead with no work: N literal SELECT 0 tasks pushed with async.push_tasks, drained, verified',
    '{"tasks": 100000}', NULL),
+  ('demo.stress_async_finish', 'stress: async',
+   'asynchronous finish overhead: N tasks on an asynchronous-finish target, each finished by an outside session with its own async.finish() and commit, drained, verified',
+   '{"tasks": 100000, "finishers": 4}', NULL),
   ('demo.stress_step_tree_select', 'stress: flow',
    'flow per-step overhead: 100k PERFORM 0 steps spread over a 100 node tree, 10 levels deep',
    '{"steps": 100000}', NULL),
@@ -3460,6 +3641,7 @@ BEGIN
   CALL demo.configure_stress_async_insert();
   CALL demo.configure_stress_step_tree();
   CALL demo.configure_stress_async_select();
+  CALL demo.configure_stress_async_finish();
   CALL demo.configure_stress_step_tree_select();
   CALL demo.configure_stress_queue();
   CALL demo.configure_etl_nightly();
