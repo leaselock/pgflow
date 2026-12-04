@@ -217,9 +217,9 @@ or for a node whose work is all in its static steps.
 
 ## Requirements
 
-* **PostgreSQL 14 or later** for the server library (`flow_server.sql`; async
-  needs `CREATE OR REPLACE TRIGGER`).
-* **PostgreSQL 16 or later** for `flow_ui.sql` (it uses `any_value()`).
+* **PostgreSQL 16 or later.** The scripts use its syntax (subqueries in
+  `FROM` without an alias, `any_value()`), and the server scripts refuse
+  older servers.
 * **pgasync**, installed first: `async.sql` everywhere, `async_server.sql` on the
   orchestration server.
 * **dblink**, which comes with pgasync.
@@ -801,9 +801,8 @@ things that sit at the same dependency level.
 
 **Q: What is the minimum version of postgres pgflow can run on?**
 
-A: PostgreSQL 14 for the server libraries (pgasync uses
-`CREATE OR REPLACE TRIGGER`), and 16 for `flow_ui.sql`. Stored procedures
-themselves arrived in 11. It's tested on 16 and 19.
+A: PostgreSQL 16, whose syntax the scripts use (subqueries in `FROM` without
+an alias, `any_value()`). It's tested on 16 and 19.
 
 **Q: Does pgflow include an administrative interface?**
 

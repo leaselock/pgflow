@@ -1,6 +1,22 @@
 /* extends async.sql into dependency chain processing and directly interacts
  * with its structures.
  */
+
+/* PostgreSQL 16 or later: the libraries use its syntax (subqueries in FROM
+ * without an alias, any_value()), so refuse older servers up front rather
+ * than failing partway through
+ */
+DO
+$pg_version$
+BEGIN
+  IF current_setting('server_version_num')::INT < 160000
+  THEN
+    RAISE EXCEPTION 'flow needs PostgreSQL 16 or later; this server is %',
+      current_setting('server_version');
+  END IF;
+END;
+$pg_version$;
+
 DO
 $bootstrap$
 BEGIN
