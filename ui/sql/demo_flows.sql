@@ -52,6 +52,7 @@
  */
 
 \set ON_ERROR_STOP 1
+/* quiet while loading; put back at the end of the file */
 SET client_min_messages = warning;
 
 CREATE SCHEMA IF NOT EXISTS demo;
@@ -3698,3 +3699,9 @@ BEGIN
   DELETE FROM demo.pending_callback;
 END;
 $$ LANGUAGE plpgsql;
+
+/* the session's own setting again: loaded in an interactive session, the
+ * warning level above would otherwise hide every notice that follows,
+ * async.main()'s startup messages included
+ */
+RESET client_min_messages;
