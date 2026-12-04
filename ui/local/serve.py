@@ -30,12 +30,29 @@ HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
 class Handler(http.server.SimpleHTTPRequestHandler):
     api = None
 
+    # HTTP/1.1, so a browser keeps its connections open between requests:
+    # under HTTP/1.0 each request opened a new connection, and over TLS paid a
+    # handshake (a round trip or two) before it could start.  Every response
+    # carries a Content-Length, which keep-alive needs.  An idle connection is
+    # closed after `timeout` seconds, as each one holds a thread
+    protocol_version = 'HTTP/1.1'
+    timeout = 30
+
     def log_message(self, fmt, *args):
         sys.stderr.write('%s %s\n' % (self.log_date_time_string(), fmt % args))
+
+    def log_error(self, fmt, *args):
+        # an idle keep-alive connection timing out is routine
+        if not fmt.startswith('Request timed out'):
+            super().log_error(fmt, *args)
 
     # ------------------------------------------------------------- /api/
     def proxy(self):
         url = self.api + self.path[len('/api'):]
+        if self.headers.get('Transfer-Encoding'):
+            # a chunked body isn't read here, so it can't share the
+            # connection with the next request
+            self.close_connection = True
         length = int(self.headers.get('Content-Length') or 0)
         body = self.rfile.read(length) if length else None
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
@@ -78,6 +95,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif self.command in ('GET', 'HEAD'):
             self.static()
         else:
+            # any request body is left unread: don't reuse the connection
+            self.close_connection = True
             self.send_error(405)
 
     do_GET = do_HEAD = do_POST = do_PATCH = do_PUT = do_DELETE = do_OPTIONS = route

@@ -745,16 +745,43 @@ async function childGraph(flow, runId) {
 
 /* load the graphs of the flows that flow nodes run, to expand them all,
  * nested ones included (configure_flow rejects cycles).  nodes: graph nodes
- * (runsFlow, childRun) */
+ * (runsFlow, childRun).  One level at a time, and each level's child runs in
+ * two requests per 10 runs (flow_id=in.(...)) rather than two per run: over HTTP/1.1 a
+ * browser holds at most 6 requests to a host at once, and a page with many
+ * flow nodes would queue them behind each other, a round trip per 6 */
 async function loadExpanded(nodes, prefix = '', into = new Map()) {
-  await Promise.all(nodes.filter(n => n.runsFlow).map(async n => {
-    const key = prefix + n.node;
+  let level = nodes.filter(n => n.runsFlow).map(n => ({ n, key: prefix + n.node }));
+  while (level.length) {
+    const ids = [...new Set(level.map(({ n }) => n.childRun).filter(Boolean))];
+    const runs = new Map(ids.map(id => [String(id), { nodes: [], deps: [] }]));
+    /* at most 10 runs a request, so a level of many large child flows stays
+       well under the API's row cap (db-max-rows) */
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += 10) chunks.push(ids.slice(i, i + 10));
     try {
-      const sub = await childGraph(n.runsFlow, n.childRun);
-      into.set(key, sub);
-      await loadExpanded(sub.nodes, key + KEY_SEP, into);
-    } catch (e) { toast(e.message, true); }
-  }));
+      await Promise.all(chunks.map(async chunk => {
+        const inList = `in.(${chunk.join(',')})`;
+        const [nodesAll, depsAll] = await Promise.all([
+          api.get('flow_run_nodes', { flow_id: inList, order: 'flow_id,node' }),
+          api.get('flow_run_dependencies', { flow_id: inList }),
+        ]);
+        nodesAll.forEach(r => runs.get(String(r.flow_id))?.nodes.push(r));
+        depsAll.forEach(r => runs.get(String(r.flow_id))?.deps.push(r));
+      }));
+    } catch (e) { toast(e.message, true); return into; }
+    const next = [];
+    await Promise.all(level.map(async ({ n, key }) => {
+      try {
+        const run = n.childRun && runs.get(String(n.childRun));
+        const sub = run
+          ? { nodes: runGraphNodes(run.nodes), edges: run.deps, lines: [`run #${n.childRun}`], runId: n.childRun, flow: n.runsFlow }
+          : await childGraph(n.runsFlow, n.childRun);
+        into.set(key, sub);
+        sub.nodes.filter(c => c.runsFlow).forEach(c => next.push({ n: c, key: key + KEY_SEP + c.node }));
+      } catch (e) { toast(e.message, true); }
+    }));
+    level = next;
+  }
   return into;
 }
 
@@ -1619,10 +1646,15 @@ async function pageRun(id, pickNode = null) {
     if (sub) { location.hash = sub.runId ? `#/runs/${sub.runId}` : `#/flows/${encodeURIComponent(sub.flow)}`; return; }
     selectNode(id);
   };
-  /* expand / collapse the flow nodes: reloads the run, and its child runs */
+  /* expand / collapse the flow nodes: reloads the run, and its child runs.
+   * The graph changes size, so fit it again (and let auto layout pick its
+   * direction afresh) rather than keep a pan or zoom that may now be off it
+   */
   $('#expand').onclick = () => {
     view.expand = !view.expand;
     $('#expand').textContent = expandFlows.label(view.expand);
+    const pz = $('#graph')._pz;
+    if (pz) pz.user = false;
     load(true);
   };
 

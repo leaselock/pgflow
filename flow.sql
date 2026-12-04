@@ -346,7 +346,12 @@ $$ LANGUAGE PLPGSQL;
 
 
 
-/* sets priority of a running flow. */
+/* sets priority of a running flow, its child runs and theirs.  Tasks and
+ * child runs created while this runs read the priority before it commits and
+ * keep the old one (priority only orders dispatch, so they still run); a
+ * second call puts them right, and creates no such stragglers itself, since
+ * the first call's priority is committed by then.
+ */
 CREATE OR REPLACE FUNCTION flow.set_priority(
   _flow_id BIGINT,
   _priority flow.flow_priority_t) RETURNS VOID AS
@@ -375,12 +380,24 @@ BEGIN
     AND processed IS NULL
     AND force_priority IS DISTINCT FROM _priority;
 
-  /* adjust flow */
-  UPDATE flow.v_flow_task SET priority = _priority 
-  WHERE 
-    flow_id = _flow_id
-    AND processed IS NULL
-    AND priority != _priority;
+  /* adjust flow.  A task that finishes meanwhile moves to another partition
+   * of async.task, and an UPDATE waiting on it can't follow it there
+   * (serialization_failure): try again, when the finished task no longer
+   * matches
+   */
+  FOR _try IN 1..100
+  LOOP
+    BEGIN
+      UPDATE flow.v_flow_task SET priority = _priority 
+      WHERE 
+        flow_id = _flow_id
+        AND processed IS NULL
+        AND priority != _priority;
+      EXIT;
+    EXCEPTION WHEN serialization_failure THEN
+      IF _try = 100 THEN RAISE; END IF;
+    END;
+  END LOOP;
 
   /* adjust child flows, and theirs: a child flow can run flows too */
   PERFORM flow.set_priority(f.flow_id, _priority)
@@ -421,13 +438,18 @@ BEGIN
     RETURN;
   END IF;  
 
-  UPDATE flow.v_flow_task SET priority = _priority 
-  WHERE 
-    flow_id = _flow_id
-    AND task_id = _task_id
-    AND processed IS NULL
-    AND priority != _priority
-    AND NOT is_node;
+  /* the task may finish meanwhile (see set_priority) */
+  BEGIN
+    UPDATE flow.v_flow_task SET priority = _priority 
+    WHERE 
+      flow_id = _flow_id
+      AND task_id = _task_id
+      AND processed IS NULL
+      AND priority != _priority
+      AND NOT is_node;
+  EXCEPTION WHEN serialization_failure THEN
+    NULL;  /* finished: nothing left to prioritize */
+  END;
 
   /* reprioritize any child flows */
   PERFORM flow.set_priority(flow_id, _priority)

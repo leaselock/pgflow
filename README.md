@@ -685,7 +685,7 @@ in client databases.
 | `flow.create_flow(_flow, _arguments JSONB, _only_these_nodes TEXT[] DEFAULT NULL, …, _force_priority INT DEFAULT NULL) RETURNS BIGINT` | run a flow; returns `flow_id`. `_only_these_nodes` runs a subset (other nodes count as done); `_force_priority` runs every task at one priority |
 | `flow.cancel(_flow_id)` | cancel a running flow, its tasks and its child flows |
 | `flow.restart_flow(_flow_id, _node TEXT DEFAULT NULL)` | re-run from `_node` (the node and its descendants), or the whole flow when `_node` is NULL **†** |
-| `flow.set_priority(_flow_id, _priority)` | change the priority of a flow's pending tasks (from client databases **†**) |
+| `flow.set_priority(_flow_id, _priority)` | change the priority of a flow's pending tasks, its child runs and theirs, and of work they create later (from client databases **†**). Work created at the same moment can miss it; calling it again catches up |
 | `flow.set_step_priority(_flow_id, _task_id, _priority)` | change one task's priority (from client databases **†**) |
 | `CALL flow.push_steps(_flow_id, _node, _arguments JSONB[], _flush_transaction_when_client DEFAULT true, _yield_upon_finish DEFAULT true)` | add steps to a running node; with `_yield_upon_finish`, the node waits for them |
 | `CALL flow.finish(_args flow.callback_arguments_t, _failed DEFAULT false, _error_message DEFAULT NULL, …)` | complete the task identified by callback arguments |
@@ -695,6 +695,14 @@ in client databases.
 | `flow.graphviz(_flow_id) RETURNS TEXT` | DOT source for the flow, coloured by status (`flow_ui.sql`) |
 
 `create_flow` was called `run_flow` in older versions of this README.
+
+**`set_priority` and work created at the same moment.** A task or child run
+that is created while `set_priority` is running reads the flow's priority
+before the change commits, and keeps the old one. Priority only orders
+dispatch, so such work still runs; it just doesn't move up (or down) the
+queue. Calling `set_priority` a second time puts it right: the second call
+re-applies the priority to everything unfinished, and work created during it
+already sees the new value.
 
 `flow.flow_succeeded(_flow_id) RETURNS BOOL` (server) applies the
 [success rule](#flow) to a processed run; `flow.flow.succeeded` stores it.

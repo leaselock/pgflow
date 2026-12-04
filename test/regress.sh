@@ -290,8 +290,11 @@ if wants flows; then
         SELECT f.flow_id, f.succeeded FROM flow.flow f JOIN c ON f.parent_flow_id = c.flow_id)
       SELECT count(*) || '|' || count(*) FILTER (WHERE NOT succeeded) FROM c")"
     # set_priority right after the start reaches the whole tree: tasks and
-    # child runs created later at every level get it too
+    # child runs created later at every level get it too.  Work created while
+    # the first call runs can miss it (documented); the second call catches up
     id=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.nested', '{\"sleep_ms\": 300, \"failures\": false}')" 2>&1)
+    q "$PGFLOW_DB" "SELECT flow.set_priority($id, 7)" >/dev/null
+    sleep 0.5
     q "$PGFLOW_DB" "SELECT flow.set_priority($id, 7)" >/dev/null
     for i in $(seq 1 240); do
       case "$(q "$PGFLOW_DB" "SELECT processed IS NOT NULL FROM flow.flow WHERE flow_id = $id")" in t) break;; esac
