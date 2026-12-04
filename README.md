@@ -243,7 +243,9 @@ mode that fits your environment.
 ### 1. Docker: everything, with the web console and demo flows
 
 `ui/deploy` starts PostgreSQL 19 with async and flow installed, an orchestrator,
-PostgREST, the web console and (optionally) the demo flows:
+PostgREST, the web console and (optionally) the demo code. The demo flows
+themselves are installed from the console: **Flows → Install demo flows**,
+then run `demo.showcase` to watch one fill in:
 
 ```sh
 # pgflow and pgasync cloned side by side (else set PGFLOW_ASYNC_DIR in .env)
@@ -757,8 +759,9 @@ orchestrator. Access is role based: viewer, operator or admin.
 
 ## Demo flows
 
-`ui/sql/demo_flows.sql` installs 29 example flows (the Docker stack loads them
-by default). There are stress tests for both libraries: 10k-task fan-outs,
+`ui/sql/demo_flows.sql` defines 32 example flows. The Docker stack loads the
+demo code by default; the flows are created from the console (**Flows →
+Install demo flows**) or with `CALL demo.install()`. There are stress tests for both libraries: 10k-task fan-outs,
 wide and deep DAGs, sub-flow fan-out, pool contention and async callbacks.
 There are also common orchestration patterns: nightly ETL with a data-quality
 gate, ordered materialized-view refreshes, partition maintenance, chunked
