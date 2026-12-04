@@ -769,7 +769,10 @@ arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) des
 
 pgflow runs on pgasync and shares its open questions: susceptibility to bloat
 when maintenance is interrupted under high volume (the principal one), a
-single orchestrator with no failover, and inline retention. See pgasync's
+single orchestrator with no failover, tasks in flight presumed failed when
+the orchestrator restarts (so a failed step's work may in fact have
+committed: steps should be idempotent, or able to detect a repeat), and
+inline retention. See pgasync's
 [Current state and open research](https://github.com/merlinm/pgasync#current-state-and-open-research).
 Specific to pgflow:
 
