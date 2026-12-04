@@ -1,4 +1,5 @@
 comment = 'Flow automation framework server library'
 default_version = '3.0'
-module_pathname = '$libdir/flow'
-relocatable = true
+requires = 'async'
+# the scripts name their schemas, so the objects can't move
+relocatable = false

@@ -73,11 +73,7 @@ BEGIN
 
   IF _cs IS NULL
   THEN
-    SELECT COALESCE(
-      self_connection_string,
-      format('host=localhost user=%s dbname=%s', current_user, current_database()))
-    INTO _cs
-    FROM async.control;
+    _cs := async.self_connection_string();
   END IF;
 
   /* async.configure() replaces the whole configuration, so carry over every

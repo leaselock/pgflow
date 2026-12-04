@@ -325,24 +325,26 @@ psql -d appdb -f ../async/dist/scripts/async_client_full.sql -f dist/scripts/flo
 
 ### 5. As extensions (self-managed servers)
 
+Both libraries are on PGXN ([pgasync](https://pgxn.org/dist/pgasync/),
+[pgflow](https://pgxn.org/dist/pgflow/)).
+
 ```sh
-(cd ../async/dist && ./build.sh && make -C extension/server install && make -C extension/client install)
-(cd dist && ./build.sh && make -C extension/server install && make -C extension/client install)
+pgxn install pgasync && pgxn install pgflow      # from PGXN, or from checkouts:
+make -C ../async install && make install         # PG_CONFIG=... if needed
 ```
 
 ```sql
-CREATE EXTENSION dblink;          -- first: no nested CREATE EXTENSION
-CREATE EXTENSION async;           -- then async
-CREATE EXTENSION flow;            -- server database
-
-CREATE EXTENSION async_client;    -- client databases
-CREATE EXTENSION flow_client;
+CREATE EXTENSION flow CASCADE;          -- server database (creates async and dblink)
+CREATE EXTENSION flow_client CASCADE;   -- client databases (creates async_client)
 ```
 
-The same caveats apply as for async:
+The same caveats apply as for async, including how the server reaches itself
+(`SET async.self_connection_string` before `CREATE EXTENSION` when the
+default won't do; see pgasync's
+[How the server reaches itself](https://github.com/merlinm/pgasync#how-the-server-reaches-itself)):
 
-* **The `.control` files declare no `requires`**, so create the extensions in
-  order.
+* **`CREATE EXTENSION` needs a superuser**, and the objects live in the
+  `flow` and `async` schemas, which can't be moved.
 * **`pg_dump` doesn't dump extension table data**, so flow configuration and
   history would be missing from logical backups unless the tables are
   registered with `pg_extension_config_dump()`.

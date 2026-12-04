@@ -1734,8 +1734,8 @@ $$ LANGUAGE PLPGSQL SECURITY DEFINER;
  * it is recycled.  For production a pg_cron job running 'CALL async.main()'
  * every minute is the recommended watchdog; this function is a convenience.
  *
- * Requires self_connection_string (or the default
- * 'host=localhost user=<owner> dbname=<db>') to be in key=value format.
+ * Requires async.self_connection_string() (the configured one, else the
+ * default) to be in key=value format.
  */
 CREATE OR REPLACE FUNCTION pgflow_api.start_orchestrator(
   _force BOOL DEFAULT false) RETURNS TEXT AS
@@ -1752,11 +1752,7 @@ BEGIN
     RETURN 'orchestrator is already running';
   END IF;
 
-  SELECT COALESCE(
-    self_connection_string,
-    format('host=localhost user=%s dbname=%s', current_user, current_database()))
-  INTO _connstr
-  FROM async.control;
+  _connstr := async.self_connection_string();
 
   IF _connstr ~* '^postgres(ql)?://'
   THEN

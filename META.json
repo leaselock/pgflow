@@ -1,0 +1,47 @@
+{
+  "name": "pgflow",
+  "abstract": "Orchestrate PostgreSQL commands through a dependency graph (DAG)",
+  "description": "A workflow engine written in SQL, on top of pgasync: stored procedures run as the nodes of a DAG configured with JSON, on any database pgasync can reach. Fan-out steps, child flows, failure handling per dependency, argument schemas, priorities, timeouts, sensors, cancel and restart.",
+  "version": "3.0.0",
+  "maintainer": ["Merlin Moncure"],
+  "license": "bsd",
+  "provides": {
+    "flow": {
+      "abstract": "pgflow server library: the flow engine",
+      "file": "dist/extension/server/flow--3.0.sql",
+      "docfile": "README.md",
+      "version": "3.0.0"
+    },
+    "flow_client": {
+      "abstract": "pgflow client library: callbacks and flow control from other databases",
+      "file": "dist/extension/client/flow_client--3.0.sql",
+      "docfile": "README.md",
+      "version": "3.0.0"
+    }
+  },
+  "prereqs": {
+    "runtime": {
+      "requires": {
+        "PostgreSQL": "16.0.0",
+        "async": "4.0.0",
+        "plpgsql": 0
+      },
+      "recommends": {
+        "pg_cron": 0
+      }
+    }
+  },
+  "resources": {
+    "homepage": "https://github.com/merlinm/pgflow",
+    "bugtracker": { "web": "https://github.com/merlinm/pgflow/issues" },
+    "repository": {
+      "url": "https://github.com/merlinm/pgflow.git",
+      "web": "https://github.com/merlinm/pgflow",
+      "type": "git"
+    }
+  },
+  "no_index": { "directory": ["docs", "upgrade", "dist/scripts", "ui", "test"] },
+  "release_status": "stable",
+  "tags": ["workflow", "dag", "orchestration", "etl", "dependency", "async", "dblink"],
+  "meta-spec": { "version": "1.0.0", "url": "https://pgxn.org/meta/spec.txt" }
+}

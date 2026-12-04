@@ -1,4 +1,5 @@
 comment = 'Client library for flow automation framework'
 default_version = '3.0'
-module_pathname = '$libdir/flow_client'
-relocatable = true
+requires = 'async_client'
+# the scripts name their schemas, so the objects can't move
+relocatable = false
