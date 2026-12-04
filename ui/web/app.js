@@ -1835,10 +1835,13 @@ async function pageRun(id, pickNode = null) {
 
 /* ---------- flow configs */
 
+/* the Flows page's search, kept while moving between pages */
+let flowSearch = '';
+
 async function pageFlows() {
   /* fit layout: the grid scrolls inside its panel, header row stays put */
   app().classList.add('fit');
-  app().innerHTML = head('Flows', `${refreshToggle()}${can.operate() ? '<span class="actions"><button class="small" id="run-clear" hidden>Clear</button><button class="primary" id="run-sel" disabled>Run selected</button></span>' : ''}<span class="actions" id="demo-btns"></span>${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
+  app().innerHTML = head('Flows', `<input id="flow-search" type="search" placeholder="search flows" style="width:200px" value="${esc(flowSearch)}">${refreshToggle()}${can.operate() ? '<span class="actions"><button class="small" id="run-clear" hidden>Clear</button><button class="primary" id="run-sel" disabled>Run selected</button></span>' : ''}<span class="actions" id="demo-btns"></span>${can.admin() ? '<a class="btn" href="#/flows-new">New flow</a>' : ''}`) +
     '<div class="card fill fit-body"><div class="scroll" id="list"></div></div>';
   bindRefreshToggle();
 
@@ -1905,7 +1908,10 @@ async function pageFlows() {
   const load = async () => {
     try {
       /* most recently run first (likely the interesting ones), then by name */
-      const rows = await api.get('flow_configs', { order: 'last_execution_time.desc.nullslast,flow' });
+      const all = await api.get('flow_configs', { order: 'last_execution_time.desc.nullslast,flow' });
+      /* every word must appear in the flow's name, case ignored */
+      const words = flowSearch.toLowerCase().split(/\s+/).filter(Boolean);
+      const rows = all.filter(r => words.every(w => r.flow.toLowerCase().includes(w)));
       const top = $('#list').scrollTop;
       const pickCol = can.operate() ? [{ label: '', render: r => r.default_arguments_error
         ? `<input type="checkbox" disabled title="${esc(`Can't run with default arguments: ${r.default_arguments_error}`)}">`
@@ -1920,12 +1926,13 @@ async function pageFlows() {
         { label: 'Last result', render: r => r.last_execution_success === null ? (r.last_execution_flow_id ? badge('Running') : '') : badge(r.last_execution_success ? 'Finished' : 'Failed') },
         { label: 'Last error', cls: 'trunc', render: r => r.last_error_message ? `<span class="err-text" title="${esc(r.last_error_message)}">${esc(r.last_error_message.split('\n')[0])}</span>` : '' },
         { label: '', render: r => can.operate() ? `<button class="small" data-run="${esc(r.flow)}">Run</button>` : '' },
-      ], { onRow: true, empty: 'No flows configured yet.' });
+      ], { onRow: true, empty: all.length ? 'No flow matches the search.' : 'No flows configured yet.' });
       $('#list').scrollTop = top;
       bindRows($('#list'), rows, r => { location.hash = `#/flows/${encodeURIComponent(r.flow)}`; });
       $$('[data-run]', $('#list')).forEach(b => b.onclick = () => runFlowDialog(b.dataset.run));
-      /* a flow picked that has since gone (or can't run with defaults) */
-      for (const f of picked) if (!rows.some(r => r.flow === f && !r.default_arguments_error)) picked.delete(f);
+      /* a flow picked that has since gone (or can't run with defaults); one
+         the search hides stays picked */
+      for (const f of picked) if (!all.some(r => r.flow === f && !r.default_arguments_error)) picked.delete(f);
       updatePicked();
       /* shift-click sets every pickable flow from the last one clicked to
          this one as this one now is (the anchor is a flow, not a row: a
@@ -1944,6 +1951,13 @@ async function pageFlows() {
       });
     } catch (e) { $('#list').innerHTML = `<div class="err-text">${esc(e.message)}</div>`; }
   };
+  let searchTimer;
+  $('#flow-search').oninput = ev => {
+    flowSearch = ev.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(load, 150);
+  };
+
   await Promise.all([load(), demoButtons()]);
   every(3000, load);
 }
