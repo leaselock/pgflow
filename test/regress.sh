@@ -15,6 +15,8 @@
 #   schema     the argument schema validator (test/json_schema.sql)
 #   active     flow.active_runs() on pending runs and steps
 #              (test/active_runs.sql; no orchestrator needed)
+#   steps      flow.push_steps() refuses steps for a node that isn't running,
+#              also while it finishes (test/push_steps.sql)
 #   flows      demo flows end to end on the console stack's database
 #              (needs a running orchestrator), flow nodes, argument validation
 #   access     console access with and without a token for each
@@ -45,7 +47,7 @@ export PGHOST="${PGHOST:-localhost}" PGPORT="${PGPORT:-5433}"
 export PGUSER="${PGUSER:-postgres}" PGPASSWORD="${PGPASSWORD:-postgres}"
 PGFLOW_DB="${PGFLOW_DB:-flowdb}"
 API_URL="${API_URL:-http://localhost:8080/api}"
-SECTIONS="${*:-install upgrade guards client schema active flows access}"
+SECTIONS="${*:-install upgrade guards client schema active steps flows access}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pgflow-regress.XXXXXX")"
 PASS=0
@@ -148,7 +150,7 @@ FLOW_VERSION=$(sed -n "s/^UPDATE flow.control SET version = '\(.*\)';$/\1/p" "$F
 echo "pgasync $ASYNC_VERSION (from $ASYNC_PREV_REF), pgflow $FLOW_VERSION (from $FLOW_PREV_REF), server $PGHOST:$PGPORT"
 
 # --------------------------------------------------------------------------
-if wants install || wants upgrade || wants client || wants schema || wants active; then
+if wants install || wants upgrade || wants client || wants schema || wants active || wants steps; then
   section "install: fresh"
   recreate rt_fresh
   out=$(install_current rt_fresh)
@@ -255,6 +257,19 @@ if wants active; then
 fi
 
 # --------------------------------------------------------------------------
+if wants steps; then
+  section "steps: flow.push_steps() on a node that isn't running"
+  # dblink runs inside the server, so localhost is the server itself
+  cs="host=localhost port=5432 dbname=rt_fresh user=$PGUSER password=$PGPASSWORD"
+  on_stack || cs="host=$PGHOST port=$PGPORT dbname=rt_fresh user=$PGUSER password=$PGPASSWORD"
+  out=$(psql -X -q -d rt_fresh -v cs="$cs" -f "$HERE/push_steps.sql" 2>&1)
+  summary=$(echo "$out" | tail -1)
+  total=$(echo "$summary" | sed -n 's/^[0-9]* of \([0-9]*\) passed$/\1/p')
+  check "push_steps cases ($summary)" "$total of $total passed" "$summary"
+  echo "$out" | grep -A1 '^FAIL' | sed 's/^/          /'
+fi
+
+# --------------------------------------------------------------------------
 if wants flows; then
   section "flows: demo flows on $PGFLOW_DB"
   running=$(q "$PGFLOW_DB" "SELECT count(*) FROM async.control c JOIN pg_stat_activity a ON a.pid = c.pid" 2>/dev/null)
@@ -272,6 +287,7 @@ if wants flows; then
       'demo.stress_queue|{"tasks": 5000, "consumers": 2, "mode": "fetch"}' \
       'demo.stress_subflows|{"children": 20}' \
       'demo.best_effort_fanout|{"partners": 20}' \
+      'demo.paginated_fetch|{}' \
       'demo.nested|{"sleep_ms": 0, "failures": false}'
     do
       flow=${spec%%|*}; args=${spec#*|}
@@ -321,6 +337,27 @@ if wants flows; then
       SELECT count(*) || '|' || count(*) FILTER (WHERE force_priority = 7) || '|'
         || (SELECT count(*) FROM flow.v_flow_task t WHERE t.flow_id IN (SELECT flow_id FROM c) AND t.priority <> 7)
       FROM c")"
+    # pagination with a late response: page 2 of account 1 responds after
+    # its step timed out, failing the node; the response still stores its
+    # page, but its push of page 3 is refused and nothing runs afterwards
+    id=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.paginated_fetch', '{\"late_page\": 2}')" 2>&1)
+    # wait for the late response itself (the other accounts' in-flight pages
+    # respond, and are refused, sooner)
+    for i in $(seq 1 60); do
+      case "$(q "$PGFLOW_DB" "SELECT EXISTS (SELECT 1 FROM demo.pf_page
+        WHERE flow_id = $id AND account = 1 AND page = 2)")" in t) break;; esac
+      sleep 0.5
+    done
+    sleep 1
+    r=$(q "$PGFLOW_DB" "SELECT count(*) FROM async.server_log
+      WHERE message = 'flow $id node demo.pf_fetch is not running; 1 step(s) not pushed'")
+    check "demo.paginated_fetch late page: run failed, account 1 stopped at page 2, push refused, nothing left running (#$id)" \
+      "t|f|2|t|0" "$(q "$PGFLOW_DB" "
+      SELECT f.processed IS NOT NULL, f.succeeded,
+        (SELECT max(page) FROM demo.pf_page p WHERE p.flow_id = $id AND p.account = 1),
+        $r > 0,
+        (SELECT count(*) FROM flow.v_flow_task t WHERE t.flow_id = $id AND t.processed IS NULL)
+      FROM flow.flow f WHERE f.flow_id = $id")"
     out=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.stress_queue', '{\"tasks\": 0, \"bogus\": 1}')" 2>&1)
     check "invalid arguments are rejected" "1" "$(echo "$out" | grep -c 'Invalid arguments for flow demo.stress_queue')"
     check "the pool tracker is back to zero" "0" \

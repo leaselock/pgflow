@@ -117,6 +117,8 @@ CREATE OR REPLACE PROCEDURE flow.push_steps(
   _flush_transaction_when_client BOOL DEFAULT TRUE,
   _yield_upon_finish BOOL DEFAULT TRUE) AS
 $$
+DECLARE
+  _node_running BOOL;
 BEGIN
   IF (SELECT client_only FROM async.client_control)
   THEN
@@ -138,12 +140,6 @@ BEGIN
     RETURN;
   END IF; 
 
-  PERFORM flow.push_tasks(
-    _flow_id,
-   array_agg((_node, a)::flow.task_wrapper_t),
-   _source := 'push steps')
-  FROM unnest(_arguments) a;
-
   IF _yield_upon_finish 
   THEN
     UPDATE flow.v_flow_task SET yield_upon_finish = true
@@ -155,6 +151,53 @@ BEGIN
       AND yield_upon_finish IS NOT TRUE
       AND array_upper(_arguments, 1) >= 1;
   END IF;
+
+  /* Steps only join a node that is still running.  A callback arriving after
+   * its step timed out, or after the node failed or was cancelled, would
+   * otherwise start work that nothing waits for (and, when paginating, keep
+   * pushing more of it).  The share lock holds the node open until this
+   * transaction commits: a node finishing at the same moment either waits and
+   * then fails these steps along with itself, or has already finished and
+   * they are refused here.  The yield update above comes first so that
+   * concurrent pushers never upgrade a share lock.
+   *
+   * async.task is partitioned on processed, so a node that finished while
+   * this waited has moved partitions, and the lock fails with a
+   * serialization error rather than finding nothing.  Either way, the node
+   * is not running.
+   */
+  BEGIN
+    PERFORM 1 FROM flow.v_flow_task
+    WHERE
+      flow_id = _flow_id
+      AND node = _node
+      AND is_node
+      AND processed IS NULL
+    FOR SHARE;
+
+    _node_running := FOUND;
+  EXCEPTION WHEN serialization_failure THEN
+    _node_running := false;
+  END;
+
+  IF NOT _node_running
+  THEN
+    PERFORM async.log(
+      'WARNING',
+      format(
+        'flow %s node %s is not running; %s step(s) not pushed',
+        _flow_id,
+        _node,
+        COALESCE(array_upper(_arguments, 1), 0)));
+
+    RETURN;
+  END IF;
+
+  PERFORM flow.push_tasks(
+    _flow_id,
+   array_agg((_node, a)::flow.task_wrapper_t),
+   _source := 'push steps')
+  FROM unnest(_arguments) a;
 END;    
 $$ LANGUAGE PLPGSQL;
 

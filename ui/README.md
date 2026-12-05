@@ -183,6 +183,7 @@ The stress flows aren't paced.
 | `demo.wait_for_upstream` | a sensor that defers (not blocks) until another system's export is ready | `export_delay_s` 8, `poll_s` 2, `max_attempts` 15, `never_export` |
 | `demo.timeout_and_cleanup` | a job exceeds its timeout; a `continue_on_failure` cleanup still runs, publish is skipped | `job_s` 30 |
 | `demo.best_effort_fanout` | partial success with `all_steps_must_complete: false`, then a report of what to retry | `partners` 40, `fail_pct` 15, `latency_ms` 150, `pace_ms` 6000 |
+| `demo.paginated_fetch` | API pagination: page 1 of each account is a request on an asynchronous-finish target, and each response pushes the next page as a step of the same node until the last page; verify checks every page was fetched exactly once. With `late_page`, that page of account 1 responds after its 5 s `step_timeout`: the node fails and the late response's push is refused (logged in `async.server_log`) | `accounts` 100, `max_pages` 30, `max_delay_ms` 300, `late_page` 0 |
 
 **Stress tests, async** (the four ways async runs tasks; see the pgasync
 README's "Four ways to run a task"):

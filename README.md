@@ -401,7 +401,7 @@ flow follows the scheme described in
 | Version | Changes |
 |---|---|
 | 3.1 | works with pgasync 5.x, which the console API now needs (finish requests are no longer tasks, so it stops filtering them out); `demo.stress_async_finish` |
-| 3.2 | `flow.active_runs()`: the active runs (and, deep, their unfinished steps) whose arguments match given criteria, for admission checks before `create_flow()` |
+| 3.2 | `flow.active_runs()`: the active runs (and, deep, their unfinished steps) whose arguments match given criteria, for admission checks before `create_flow()`; `push_steps()` only adds steps to a node that is still running (a late callback, after a timeout or the node's failure, is refused and logged) |
 | 2.2 | works with pgasync 4.x |
 | 2.1 | works with pgasync 3.x |
 | 2.0 | `flow.control` records the installed version; `flow.flow_configuration.argument_schema` ([argument schemas](#argument-schemas)) |
@@ -692,7 +692,7 @@ in client databases.
 | `flow.restart_flow(_flow_id, _node TEXT DEFAULT NULL)` | re-run from `_node` (the node and its descendants), or the whole flow when `_node` is NULL **†** |
 | `flow.set_priority(_flow_id, _priority)` | change the priority of a flow's pending tasks, its child runs and theirs, and of work they create later (from client databases **†**). Work created at the same moment can miss it; calling it again catches up |
 | `flow.set_step_priority(_flow_id, _task_id, _priority)` | change one task's priority (from client databases **†**) |
-| `CALL flow.push_steps(_flow_id, _node, _arguments JSONB[], _flush_transaction_when_client DEFAULT true, _yield_upon_finish DEFAULT true)` | add steps to a running node; with `_yield_upon_finish`, the node waits for them |
+| `CALL flow.push_steps(_flow_id, _node, _arguments JSONB[], _flush_transaction_when_client DEFAULT true, _yield_upon_finish DEFAULT true)` | add steps to a running node; with `_yield_upon_finish`, the node waits for them. A step can push more steps to its own node (pagination: each page pushes the next). Steps for a node that isn't running are refused, with a warning in `async.server_log` |
 | `CALL flow.finish(_args flow.callback_arguments_t, _failed DEFAULT false, _error_message DEFAULT NULL, …)` | complete the task identified by callback arguments |
 | `CALL flow.finish(_task_ids BIGINT[], _failed DEFAULT false, _error_message DEFAULT NULL, …)` | complete tasks by id (external callbacks) |
 | `CALL flow.defer(_args, _duration INTERVAL)` | re-run this task after `_duration` |
@@ -845,14 +845,15 @@ orchestrator. Access is role based: viewer, operator or admin.
 
 ## Demo flows
 
-`ui/sql/demo_flows.sql` defines 32 example flows. The Docker stack loads the
+`ui/sql/demo_flows.sql` defines 33 example flows. The Docker stack loads the
 demo code by default; the flows are created from the console (**Flows →
 Install demo flows**) or with `CALL demo.install()`. There are stress tests for both libraries: 10k-task fan-outs,
 wide and deep DAGs, sub-flow fan-out, pool contention and async callbacks.
 There are also common orchestration patterns: nightly ETL with a data-quality
 gate, ordered materialized-view refreshes, partition maintenance, chunked
-backfills, per-tenant sub-flows, sensors, timeouts with cleanup and
-best-effort fan-out, and flow nodes nested two levels deep (`demo.nested`). `SELECT * FROM demo.catalog` lists them with their
+backfills, per-tenant sub-flows, sensors, timeouts with cleanup,
+best-effort fan-out, API pagination (each page's response pushes the next),
+and flow nodes nested two levels deep (`demo.nested`). `SELECT * FROM demo.catalog` lists them with their
 arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) describes each one.
 
 ## Current state and open research

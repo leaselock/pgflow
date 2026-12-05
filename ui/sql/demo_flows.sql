@@ -321,6 +321,12 @@ $$ LANGUAGE plpgsql;
  * callback later" register the task here with a due time; demo.callback_pump()
  * runs inside the orchestrator loop (an async LOOP routine) and finishes due
  * tasks in bulk, as an external service would by calling flow.finish().
+ *
+ * A callback can carry a response handler (on_response, a procedure taking
+ * the task id), called just before the task is finished: the place where a
+ * real callback stores what came back and acts on it, such as pushing the
+ * next page (demo.paginated_fetch).  A handler that raises fails its task
+ * with the error.
  * ------------------------------------------------------------------------- */
 
 CREATE TABLE IF NOT EXISTS demo.pending_callback
@@ -330,6 +336,8 @@ CREATE TABLE IF NOT EXISTS demo.pending_callback
   fail BOOL NOT NULL DEFAULT false,
   message TEXT
 );
+
+ALTER TABLE demo.pending_callback ADD COLUMN IF NOT EXISTS on_response TEXT;
 
 CREATE INDEX IF NOT EXISTS pending_callback_due_idx ON demo.pending_callback(due);
 
@@ -350,25 +358,59 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+/* like register_callback, with a response handler (see above) */
+CREATE OR REPLACE PROCEDURE demo.register_response(
+  _task_id BIGINT,
+  _delay_ms FLOAT8,
+  _on_response TEXT) AS
+$$
+BEGIN
+  INSERT INTO demo.pending_callback(task_id, due, on_response)
+  VALUES (
+    _task_id,
+    clock_timestamp() + make_interval(secs => GREATEST(_delay_ms, 50) / 1000.0),
+    _on_response)
+  ON CONFLICT (task_id) DO NOTHING;
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE PROCEDURE demo.callback_pump() AS
 $$
 DECLARE
   r RECORD;
+  _due demo.pending_callback[];
+  _error TEXT;
 BEGIN
+  WITH taken AS
+  (
+    DELETE FROM demo.pending_callback
+    WHERE task_id IN (
+      SELECT task_id
+      FROM demo.pending_callback
+      WHERE due <= clock_timestamp()
+      ORDER BY due
+      LIMIT 2000)
+    RETURNING *
+  )
+  SELECT array_agg(taken ORDER BY taken.due) INTO _due FROM taken;
+
+  /* response handlers run first, one at a time; one that raises fails its
+   * task rather than the batch
+   */
+  FOR r IN SELECT * FROM unnest(_due) d WHERE d.on_response IS NOT NULL
+  LOOP
+    BEGIN
+      EXECUTE format('CALL %s($1)', r.on_response) USING r.task_id;
+    EXCEPTION WHEN OTHERS THEN
+      _error := SQLERRM;
+      PERFORM async.finish(array[r.task_id], 'FAILED', _error);
+      _due := array(SELECT d FROM unnest(_due) d WHERE d.task_id != r.task_id);
+    END;
+  END LOOP;
+
   FOR r IN
-    WITH due AS
-    (
-      DELETE FROM demo.pending_callback
-      WHERE task_id IN (
-        SELECT task_id
-        FROM demo.pending_callback
-        WHERE due <= clock_timestamp()
-        ORDER BY due
-        LIMIT 2000)
-      RETURNING task_id, fail, message
-    )
     SELECT fail, min(message) AS message, array_agg(task_id) AS task_ids
-    FROM due
+    FROM unnest(_due)
     GROUP BY fail
   LOOP
     PERFORM async.finish(
@@ -2655,6 +2697,166 @@ END;
 $cfg$ LANGUAGE plpgsql;
 
 
+/* --- paginated_fetch --------------------------------------------------------
+ * Pagination, as API fetches do it: a response says whether there is another
+ * page, so the steps aren't known up front.  The node pushes page 1 of each
+ * account; each page is a request on the asynchronous-finish target, and its
+ * response (the callback service's handler, demo.pf_response) stores the page
+ * and, until the last one, pushes the next page as a new step of the same
+ * node.  It pushes before the task finishes, so the node always has an
+ * unfinished step and can't complete early.  verify then checks every page of
+ * every account was fetched exactly once.
+ *
+ *   fetch (page 1 per account; each page pushes the next) --> verify
+ *
+ * A response that arrives after its step timed out (late_page: page n of
+ * account 1 takes 8 s against a 5 s step_timeout) shows the other side: the
+ * timeout fails the node, so the late response's push is refused (logged in
+ * async.server_log) instead of starting pages nothing waits for.
+ *
+ *   accounts (100), max_pages (30), max_delay_ms (300), late_page (0 = none)
+ */
+CREATE TABLE IF NOT EXISTS demo.pf_page
+(
+  flow_id BIGINT,
+  account INT,
+  page INT,
+  last_page INT NOT NULL,
+  fetches INT NOT NULL DEFAULT 1,
+  fetched TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (flow_id, account, page)
+);
+
+/* how many pages the simulated API has for an account: account 1 always has
+ * max_pages (so a late page always has a next one), the others vary
+ */
+CREATE OR REPLACE FUNCTION demo.pf_last_page(
+  _flow_id BIGINT, _account INT, _max_pages INT) RETURNS INT AS
+$$
+  SELECT CASE
+    WHEN _account = 1 THEN _max_pages
+    ELSE 1 + (_account * 7 + _flow_id) % _max_pages
+  END::INT;
+$$ LANGUAGE SQL IMMUTABLE;
+
+CREATE OR REPLACE PROCEDURE demo.pf_plan(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _steps JSONB[] := array(
+    SELECT jsonb_build_object('account', a, 'page', 1)
+    FROM generate_series(1, demo.arg_int(_args, 'accounts', 100)) a);
+BEGIN
+  CALL flow.push_steps(_args.flow_id, _args.node, _steps);
+END;
+$$ LANGUAGE plpgsql;
+
+/* send the request; the response comes back through the callback service */
+CREATE OR REPLACE PROCEDURE demo.pf_request(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  _late BOOL :=
+    (_args.step_arguments->>'account')::INT = 1
+    AND (_args.step_arguments->>'page')::INT = demo.arg_int(_args, 'late_page', 0);
+BEGIN
+  CALL demo.register_response(
+    _args.task_id,
+    CASE WHEN _late THEN 8000 ELSE random() * demo.arg_num(_args, 'max_delay_ms', 300) END,
+    'demo.pf_response');
+END;
+$$ LANGUAGE plpgsql;
+
+/* the response: store the page, then push the next one if there is one.
+ * _yield_upon_finish is false: the node already waits for its steps.
+ */
+CREATE OR REPLACE PROCEDURE demo.pf_response(_task_id BIGINT) AS
+$$
+DECLARE
+  t RECORD;
+  _account INT;
+  _page INT;
+  _last_page INT;
+BEGIN
+  SELECT flow_id, node, step_arguments INTO t
+  FROM flow.v_flow_task
+  WHERE task_id = _task_id;
+
+  _account := (t.step_arguments->>'account')::INT;
+  _page := (t.step_arguments->>'page')::INT;
+  _last_page := demo.pf_last_page(t.flow_id, _account,
+    COALESCE((flow.args(t.flow_id)->>'max_pages')::INT, 30));
+
+  INSERT INTO demo.pf_page(flow_id, account, page, last_page)
+  VALUES (t.flow_id, _account, _page, _last_page)
+  ON CONFLICT (flow_id, account, page) DO UPDATE SET
+    fetches = demo.pf_page.fetches + 1;
+
+  IF _page < _last_page
+  THEN
+    CALL flow.push_steps(
+      t.flow_id,
+      t.node,
+      array[t.step_arguments || jsonb_build_object('page', _page + 1)],
+      _yield_upon_finish := false);
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+/* every account's pages 1..last, each fetched once */
+CREATE OR REPLACE PROCEDURE demo.pf_verify(_args flow.callback_arguments_t) AS
+$$
+DECLARE
+  r RECORD;
+BEGIN
+  SELECT
+    sum(demo.pf_last_page(_args.flow_id, a, demo.arg_int(_args, 'max_pages', 30))) AS expected,
+    (SELECT count(*) FROM demo.pf_page p WHERE p.flow_id = _args.flow_id) AS fetched,
+    (SELECT count(*) FROM demo.pf_page p
+     WHERE p.flow_id = _args.flow_id AND p.fetches > 1) AS repeated,
+    (SELECT count(*) FROM demo.pf_page p
+     WHERE p.flow_id = _args.flow_id AND p.page > p.last_page) AS extra
+  INTO r
+  FROM generate_series(1, demo.arg_int(_args, 'accounts', 100)) a;
+
+  IF r.fetched != r.expected OR r.repeated > 0 OR r.extra > 0
+  THEN
+    RAISE EXCEPTION 'demo paginated_fetch #%: % of % pages fetched, % repeated, % past the last page',
+      _args.flow_id, r.fetched, r.expected, r.repeated, r.extra;
+  END IF;
+
+  PERFORM async.log(format('demo paginated_fetch #%s: %s pages over %s accounts, each fetched once',
+    _args.flow_id, r.fetched, demo.arg_int(_args, 'accounts', 100)));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE PROCEDURE demo.configure_paginated_fetch() AS
+$cfg$
+BEGIN
+  PERFORM flow.configure_flow('demo.paginated_fetch', $j$
+  {
+    "argument_schema": {
+      "type": "object",
+      "description": "pages fetched one after another, each response pushing the next",
+      "properties": {
+        "accounts": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 100, "description": "accounts to fetch, each its own chain of pages"},
+        "max_pages": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 30, "description": "most pages an account has (account 1 has this many)"},
+        "max_delay_ms": {"type": "number", "minimum": 0, "maximum": 4000, "default": 300, "description": "longest response time of a page (ms)"},
+        "late_page": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "this page of account 1 responds after its step timed out (0 = none)"}
+      },
+      "x-order": ["accounts", "max_pages", "max_delay_ms", "late_page"],
+      "additionalProperties": false
+    },
+    "nodes": [
+      {"node": "demo.pf_fetch", "target": "DEMO_ASYNC", "synchronous": true,
+       "node_routine": "demo.pf_plan", "step_routine": "demo.pf_request",
+       "step_timeout": "5 seconds"},
+      {"node": "demo.pf_verify", "target": "SELF", "routine": "demo.pf_verify",
+       "dependencies": [{"parent": "demo.pf_fetch"}]}
+    ]
+  }$j$);
+END;
+$cfg$ LANGUAGE plpgsql;
+
+
 /* --- demo_pipeline ----------------------------------------------------------
  * The original small demo: extract -> transform (6 parallel steps) -> load
  * -> report (report runs even if load fails).
@@ -3405,6 +3607,7 @@ BEGIN
   DELETE FROM demo.upstream_signal;
   DELETE FROM demo.sensor_attempt;
   DELETE FROM demo.pending_callback;
+  DELETE FROM demo.pf_page;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -3595,6 +3798,9 @@ VALUES
   ('demo.best_effort_fanout', 'orchestration',
    'notify 40 partners, tolerate failures, report what needs a retry',
    '{"partners": 40, "fail_pct": 15}', NULL),
+  ('demo.paginated_fetch', 'orchestration',
+   'API pagination: each page''s response pushes the next page as a step of the same node; verify checks every page was fetched once. late_page makes a response arrive after its step timed out: the node fails and the late push is refused',
+   '{"accounts": 100, "max_pages": 30}', '{"late_page": 2}'),
   ('demo.cleanup', 'maintenance',
    'remove the data the demos leave behind (demo_wh tables, run-time tables, sensor state, async batch task history); {"results": true} also clears stress results',
    '{}', NULL)
@@ -3654,6 +3860,7 @@ BEGIN
   CALL demo.configure_wait_for_upstream();
   CALL demo.configure_timeout_and_cleanup();
   CALL demo.configure_best_effort_fanout();
+  CALL demo.configure_paginated_fetch();
   CALL demo.configure_cleanup();
 END;
 $$ LANGUAGE plpgsql;
@@ -3697,6 +3904,7 @@ BEGIN
     loop_routines = array_remove(loop_routines, 'demo.callback_pump()');
 
   DELETE FROM demo.pending_callback;
+  DELETE FROM demo.pf_page;
 END;
 $$ LANGUAGE plpgsql;
 
