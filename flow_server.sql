@@ -585,6 +585,172 @@ $$
 $$ LANGUAGE SQL STABLE;
 
 
+/* Where _criteria matches inside _document: the shortest JSON path to an
+ * object containing it (jsonb @>), or no row.  Without _deep only the
+ * document itself is tested ('$').  A NULL _criteria matches every document,
+ * with a NULL path.  Paths are SQL/JSON paths: $.properties[2].
+ */
+CREATE OR REPLACE FUNCTION flow.json_match(
+  _document JSONB,
+  _criteria JSONB,
+  _deep BOOL,
+  path OUT TEXT) RETURNS SETOF TEXT AS
+$$
+  WITH RECURSIVE n(path, value) AS
+  (
+    SELECT '$'::TEXT, _document
+    UNION ALL
+    SELECT n.path || e.step, e.value
+    FROM n
+    CROSS JOIN LATERAL
+    (
+      SELECT
+        '.' || CASE
+          WHEN o.key ~ '^[A-Za-z_][A-Za-z0-9_]*$' THEN o.key
+          ELSE to_jsonb(o.key)::TEXT  /* quoted */
+        END AS step,
+        o.value
+      FROM jsonb_each(
+        CASE WHEN jsonb_typeof(n.value) = 'object' THEN n.value END) o
+      UNION ALL
+      SELECT format('[%s]', a.i - 1), a.value
+      FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(n.value) = 'array' THEN n.value END)
+        WITH ORDINALITY a(value, i)
+    ) e
+    WHERE
+      _deep
+      AND _criteria IS NOT NULL
+  )
+  SELECT CASE WHEN _criteria IS NOT NULL THEN n.path END
+  FROM n
+  WHERE
+    (_criteria IS NULL AND n.path = '$')
+    OR (jsonb_typeof(n.value) = 'object' AND n.value @> _criteria)
+  ORDER BY length(n.path), n.path
+  LIMIT 1;
+$$ LANGUAGE SQL IMMUTABLE;
+
+
+/* The active (unprocessed: pending or running) runs working on something:
+ * the runs whose arguments contain _criteria (jsonb @>), optionally only
+ * runs of flow _flow.  For admission checks before flow.create_flow() ("is
+ * this property already being ingested?"), for operators and the console.
+ *
+ *   _criteria  NULL matches every run (with _flow: every run of that flow)
+ *   _deep      false: only the runs' top-level arguments, which is fast.
+ *              true: also any depth of the arguments (a property inside a
+ *              parent's list of properties), and the unfinished steps of
+ *              the active runs, which holds work a node derived while the
+ *              run ran (months pushed as steps).  Slower: it reads every
+ *              unfinished step of the runs searched, so narrow it with
+ *              _flow where possible.  Steps are searched only with criteria.
+ *
+ * One row per matching run, and one per matching step (node and
+ * step_arguments set, NULL for a match in the run's own arguments).
+ * flow_path is the chain of runs from the top-level run down to this one;
+ * matched_path is where the criteria matched, in the run's arguments or in
+ * step_arguments.  Work a node has not yet derived exists nowhere and can't
+ * be found: check for the run itself (_flow, no criteria).  Admission is
+ * still the caller's: take a lock first, so that two callers can't both see
+ * nothing running.
+ */
+CREATE OR REPLACE FUNCTION flow.active_runs(
+  _criteria JSONB DEFAULT NULL,
+  _flow TEXT DEFAULT NULL,
+  _deep BOOL DEFAULT false,
+  flow_id OUT BIGINT,
+  flow OUT TEXT,
+  parent_flow_id OUT BIGINT,
+  flow_path OUT BIGINT[],
+  node OUT TEXT,
+  step_arguments OUT JSONB,
+  created OUT TIMESTAMPTZ,
+  matched_path OUT TEXT) RETURNS SETOF RECORD AS
+$$
+  WITH RECURSIVE active AS MATERIALIZED
+  (
+    SELECT f.flow_id, f.flow, f.parent_flow_id, f.created, f.arguments
+    FROM flow.flow f
+    WHERE
+      f.processed IS NULL
+      AND (_flow IS NULL OR f.flow = _flow)
+  ),
+  /* A deep search walks every document it tests, which is slow over many
+   * steps.  When every value of the criteria is a scalar, the same test
+   * is a jsonpath ($.** ? (@."id" == $v1 && ...)) that jsonb_path_exists()
+   * runs much faster, and only documents that pass are walked to find the
+   * path.  Criteria with object or array values are walked as they are.
+   */
+  prefilter AS MATERIALIZED
+  (
+    SELECT
+      format('$.** ? (%s)', string_agg(
+        format('@.%s == $v%s', to_jsonb(c.key)::TEXT, c.i), ' && '))::JSONPATH
+        AS path,
+      jsonb_object_agg('v' || c.i, c.value) AS vars
+    FROM jsonb_each(CASE WHEN _deep THEN _criteria END)
+      WITH ORDINALITY c(key, value, i)
+    HAVING
+      count(*) > 0
+      AND bool_and(jsonb_typeof(c.value) NOT IN ('object', 'array'))
+  ),
+  matches AS MATERIALIZED
+  (
+    /* in the run's own arguments */
+    SELECT a.flow_id, NULL::TEXT AS node, NULL::JSONB AS step_arguments, m.path
+    FROM active a
+    LEFT JOIN prefilter q ON true
+    CROSS JOIN LATERAL flow.json_match(a.arguments, _criteria, _deep) m
+    WHERE q.path IS NULL OR jsonb_path_exists(a.arguments, q.path, q.vars)
+    UNION ALL
+    /* in the arguments of a step not yet finished */
+    SELECT a.flow_id, t.node, t.step_arguments, m.path
+    FROM active a
+    JOIN flow.v_flow_task t ON t.flow_id = a.flow_id
+    LEFT JOIN prefilter q ON true
+    CROSS JOIN LATERAL flow.json_match(t.step_arguments, _criteria, true) m
+    WHERE
+      _deep
+      AND _criteria IS NOT NULL
+      AND t.processed IS NULL
+      AND NOT t.is_node
+      AND (q.path IS NULL OR jsonb_path_exists(t.step_arguments, q.path, q.vars))
+  ),
+  /* from each matching run up to its top-level run */
+  up AS
+  (
+    SELECT f.flow_id AS start, f.parent_flow_id, ARRAY[f.flow_id] AS path
+    FROM (SELECT DISTINCT m.flow_id FROM matches m) s
+    JOIN flow.flow f ON f.flow_id = s.flow_id
+    UNION ALL
+    SELECT up.start, p.parent_flow_id, p.flow_id || up.path
+    FROM up
+    JOIN flow.flow p ON p.flow_id = up.parent_flow_id
+    WHERE p.flow_id != ALL(up.path)  /* never loops; cheap insurance */
+  ),
+  paths AS
+  (
+    SELECT DISTINCT ON (up.start) up.start, up.path
+    FROM up
+    ORDER BY up.start, array_length(up.path, 1) DESC
+  )
+  SELECT
+    a.flow_id,
+    a.flow,
+    a.parent_flow_id,
+    p.path,
+    m.node,
+    m.step_arguments,
+    a.created,
+    m.path
+  FROM matches m
+  JOIN active a ON a.flow_id = m.flow_id
+  JOIN paths p ON p.start = m.flow_id
+  ORDER BY a.flow_id, m.node NULLS FIRST, m.path;
+$$ LANGUAGE SQL STABLE;
+
+
 /* Creates and sends tasks to async for processing.  It's tempting to locally 
  * record tasks for tracking purposes to simplify dependency lookups over the 
  * task table, but this introduces race conditions crossing the asynchronous

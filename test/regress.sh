@@ -13,6 +13,8 @@
 #   client     client-only database: upgrade, and the client/server version
 #              check over dblink
 #   schema     the argument schema validator (test/json_schema.sql)
+#   active     flow.active_runs() on pending runs and steps
+#              (test/active_runs.sql; no orchestrator needed)
 #   flows      demo flows end to end on the console stack's database
 #              (needs a running orchestrator), flow nodes, argument validation
 #   access     console access with and without a token for each
@@ -43,7 +45,7 @@ export PGHOST="${PGHOST:-localhost}" PGPORT="${PGPORT:-5433}"
 export PGUSER="${PGUSER:-postgres}" PGPASSWORD="${PGPASSWORD:-postgres}"
 PGFLOW_DB="${PGFLOW_DB:-flowdb}"
 API_URL="${API_URL:-http://localhost:8080/api}"
-SECTIONS="${*:-install upgrade guards client schema flows access}"
+SECTIONS="${*:-install upgrade guards client schema active flows access}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pgflow-regress.XXXXXX")"
 PASS=0
@@ -146,7 +148,7 @@ FLOW_VERSION=$(sed -n "s/^UPDATE flow.control SET version = '\(.*\)';$/\1/p" "$F
 echo "pgasync $ASYNC_VERSION (from $ASYNC_PREV_REF), pgflow $FLOW_VERSION (from $FLOW_PREV_REF), server $PGHOST:$PGPORT"
 
 # --------------------------------------------------------------------------
-if wants install || wants upgrade || wants client || wants schema; then
+if wants install || wants upgrade || wants client || wants schema || wants active; then
   section "install: fresh"
   recreate rt_fresh
   out=$(install_current rt_fresh)
@@ -240,6 +242,16 @@ if wants schema; then
   total=$(echo "$summary" | sed -n 's/^[0-9]* of \([0-9]*\) passed$/\1/p')
   check "validator cases ($summary)" "$total of $total passed" "$summary"
   echo "$out" | grep '^FAIL' | sed 's/^/          /'
+fi
+
+# --------------------------------------------------------------------------
+if wants active; then
+  section "active: flow.active_runs()"
+  out=$(psql -X -q -d rt_fresh -f "$HERE/active_runs.sql" 2>&1)
+  summary=$(echo "$out" | tail -1)
+  total=$(echo "$summary" | sed -n 's/^[0-9]* of \([0-9]*\) passed$/\1/p')
+  check "active_runs cases ($summary)" "$total of $total passed" "$summary"
+  echo "$out" | grep -A1 '^FAIL' | sed 's/^/          /'
 fi
 
 # --------------------------------------------------------------------------

@@ -25,6 +25,7 @@ database or on any database it can reach. Like async, it is 100% SQL.
 * [Configuring flows](#configuring-flows)
 * [Writing callbacks](#writing-callbacks)
 * [API](#api)
+* [Patterns](#patterns)
 * [Monitoring](#monitoring)
 * [Web console](#web-console)
 * [Demo flows](#demo-flows)
@@ -400,6 +401,7 @@ flow follows the scheme described in
 | Version | Changes |
 |---|---|
 | 3.1 | works with pgasync 5.x, which the console API now needs (finish requests are no longer tasks, so it stops filtering them out); `demo.stress_async_finish` |
+| 3.2 | `flow.active_runs()`: the active runs (and, deep, their unfinished steps) whose arguments match given criteria, for admission checks before `create_flow()` |
 | 2.2 | works with pgasync 4.x |
 | 2.1 | works with pgasync 3.x |
 | 2.0 | `flow.control` records the installed version; `flow.flow_configuration.argument_schema` ([argument schemas](#argument-schemas)) |
@@ -709,6 +711,90 @@ already sees the new value.
 
 `flow.flow_succeeded(_flow_id) RETURNS BOOL` (server) applies the
 [success rule](#flow) to a processed run; `flow.flow.succeeded` stores it.
+
+### Finding active runs
+
+```sql
+flow.active_runs(_criteria JSONB DEFAULT NULL, _flow TEXT DEFAULT NULL, _deep BOOL DEFAULT false)
+  RETURNS SETOF RECORD   -- (server)
+```
+
+Lists the active runs (not yet processed: pending or running) whose
+arguments match `_criteria`, for questions like "is something already
+running for this property?" before calling `create_flow()`.
+
+* **Shallow (the default)** matches a run's own arguments by jsonb
+  containment (`arguments @> _criteria`). It's fast: one look at each active
+  run.
+* **Deep (`_deep := true`)** finds the criteria anywhere: in an object at any
+  depth of a run's arguments (such as an item in a list), and in the
+  arguments of the run's unfinished steps. A run that lists an item in its
+  arguments but hasn't pushed its steps yet is found too. Deep reads every
+  unfinished step of the active runs, so it costs more (about 100 ms per
+  100,000 unfinished steps).
+* **`_criteria` NULL** lists every active run (of `_flow`, when given).
+* **`_flow`** limits the search to runs of one flow. Child runs are found
+  under their own flow's name.
+
+Each row is a match, so a run can appear more than once (its arguments, and
+some of its steps):
+
+| Column | Meaning |
+|---|---|
+| `flow_id`, `flow`, `parent_flow_id`, `created` | the run |
+| `flow_path` | the run's ancestry, top-level run first, ending with `flow_id` |
+| `node`, `step_arguments` | the matching step; NULL when the run's arguments matched |
+| `matched_path` | where the match is, as a jsonpath (`$` is the whole document, `$.properties[1]` an item); NULL without criteria |
+
+```sql
+-- is property 42 being worked on anywhere, at any level?
+SELECT flow_id, flow, flow_path, node, matched_path
+FROM flow.active_runs('{"property_id": 42}', _deep := true);
+```
+
+Numbers match by value (`3.0` matches `3`). When there are several keys,
+they must all match in the same object.
+
+## Patterns
+
+### Run one at a time
+
+To keep a family of flows from running concurrently (or more than *n* at a
+time), give their top-level node a target, or a
+[concurrency pool](#node-keys), with `max_concurrency` 1 (or *n*), and keep
+yielded tasks counted (`concurrency_track_yielded` on the target, or the
+node's `track_yielded`). A node that waits for its child runs then keeps its
+slot while they run, and the next run's node waits in the queue, in priority
+order. Nothing is refused: every run created still runs, in turn.
+
+### Admission: don't start what's already running
+
+Deciding whether to create a run at all is the caller's job, since the rule
+is usually about the arguments ("not if this property is already being
+loaded"), not just the flow's name. Serialize the callers, look for matching
+work with `flow.active_runs()`, apply your own rules, then create:
+
+```sql
+CREATE FUNCTION etl.start_load(_property_id INT, flow_id OUT BIGINT) RETURNS BIGINT AS
+$$
+BEGIN
+  /* without the lock, two callers can both find nothing and both create */
+  PERFORM pg_advisory_xact_lock(hashtext('etl.start_load'));
+
+  IF EXISTS (
+    SELECT 1 FROM flow.active_runs(
+      jsonb_build_object('property_id', _property_id), _deep := true))
+  THEN
+    RETURN;   -- already running or queued: flow_id is NULL
+  END IF;
+
+  flow_id := flow.create_flow('etl.load', jsonb_build_object('property_id', _property_id));
+END;
+$$ LANGUAGE plpgsql;
+```
+
+The two combine: admission decides what gets created, and targets and pools
+decide how much of it runs at once.
 
 ## Monitoring
 

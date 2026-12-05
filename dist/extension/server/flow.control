@@ -1,5 +1,5 @@
 comment = 'Flow automation framework server library'
-default_version = '3.1'
+default_version = '3.2'
 requires = 'async'
 # the scripts name their schemas, so the objects can't move
 relocatable = false
