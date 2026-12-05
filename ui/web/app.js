@@ -1503,7 +1503,9 @@ function renderArgs(box, schema) {
     return;
   }
   const req = new Set(schema.required || []);
-  box.innerHTML = `<div class="field"><span>Arguments${schema.description ? ': ' + esc(schema.description) : ''}</span></div>
+  /* the schema's top-level description describes the flow, not its arguments */
+  box.innerHTML = `${schema.description ? `<p class="flow-description">${esc(schema.description)}</p>` : ''}
+    <div class="field"><span>Arguments</span></div>
     <div class="args-split">
       <div class="arg-form">${orderedProps(schema).map(([k, s]) => argField(k, s || {}, req.has(k))).join('')}</div>
       <label class="field"><span>JSON (edit either side)</span>${textarea}<small class="muted args-status">Checked against the flow's argument schema when the run starts.</small></label>
