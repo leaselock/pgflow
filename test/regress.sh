@@ -55,8 +55,8 @@ FAIL=0
 
 pass() { PASS=$((PASS + 1)); echo "  PASS  $*"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FAIL  $*"; }
-check() {  # description expected actual
-  if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected '$2', got '$3')"; fi
+check() {  # description expected actual; returns 1 on a failure
+  if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected '$2', got '$3')"; return 1; fi
 }
 section() { echo; echo "== $*"; }
 wants() { case " $SECTIONS " in *" $1 "*) return 0;; esac; return 1; }
@@ -323,6 +323,9 @@ if wants flows; then
     # the first call runs can miss it (documented); the second call catches up
     id=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.nested', '{\"sleep_ms\": 300, \"failures\": false}')" 2>&1)
     q "$PGFLOW_DB" "SELECT flow.set_priority($id, 7)" >/dev/null
+    # a task that finished before the call can't be changed (on an idle
+    # server the first node can finish within milliseconds of the start)
+    t1=$(q "$PGFLOW_DB" "SELECT clock_timestamp()")
     sleep 0.5
     q "$PGFLOW_DB" "SELECT flow.set_priority($id, 7)" >/dev/null
     for i in $(seq 1 240); do
@@ -335,7 +338,8 @@ if wants flows; then
         UNION ALL
         SELECT f.flow_id, f.force_priority FROM flow.flow f JOIN c ON f.parent_flow_id = c.flow_id)
       SELECT count(*) || '|' || count(*) FILTER (WHERE force_priority = 7) || '|'
-        || (SELECT count(*) FROM flow.v_flow_task t WHERE t.flow_id IN (SELECT flow_id FROM c) AND t.priority <> 7)
+        || (SELECT count(*) FROM flow.v_flow_task t WHERE t.flow_id IN (SELECT flow_id FROM c) AND t.priority <> 7
+           AND (t.processed IS NULL OR t.processed > '$t1'))
       FROM c")"
     # pagination with a late response: page 2 of account 1 responds after
     # its step timed out, failing the node; the response still stores its
@@ -357,7 +361,10 @@ if wants flows; then
         (SELECT max(page) FROM demo.pf_page p WHERE p.flow_id = $id AND p.account = 1),
         $r > 0,
         (SELECT count(*) FROM flow.v_flow_task t WHERE t.flow_id = $id AND t.processed IS NULL)
-      FROM flow.flow f WHERE f.flow_id = $id")"
+      FROM flow.flow f WHERE f.flow_id = $id")" ||
+      q "$PGFLOW_DB" "SELECT 'account 1 page ' || (step_arguments->>'page') || ': ' || processing_error
+        FROM flow.v_flow_task WHERE flow_id = $id AND step_arguments->>'account' = '1'
+        AND processing_error IS NOT NULL ORDER BY task_id" | sed 's/^/          /'
     out=$(q "$PGFLOW_DB" "SELECT flow.create_flow('demo.stress_queue', '{\"tasks\": 0, \"bogus\": 1}')" 2>&1)
     check "invalid arguments are rejected" "1" "$(echo "$out" | grep -c 'Invalid arguments for flow demo.stress_queue')"
     check "the pool tracker is back to zero" "0" \

@@ -1,5 +1,7 @@
 # pgflow: orchestrate postgres commands through a dependency framework
 
+[![test](https://github.com/merlinm/pgflow/actions/workflows/test.yml/badge.svg)](https://github.com/merlinm/pgflow/actions/workflows/test.yml)
+
 pgflow runs stored procedures as the nodes of a dependency graph (a DAG). A
 flow is configured once with JSON and can then be run any number of times with
 different arguments. Each node starts when its parents finish. When a node
@@ -29,6 +31,7 @@ database or on any database it can reach. Like async, it is 100% SQL.
 * [Monitoring](#monitoring)
 * [Web console](#web-console)
 * [Demo flows](#demo-flows)
+* [Testing](#testing)
 * [Current state and open research](#current-state-and-open-research)
 * [Known limitations](#known-limitations)
 * [FAQ](#faq)
@@ -225,7 +228,8 @@ or for a node whose work is all in its static steps.
   orchestration server.
 * **dblink**, which comes with pgasync.
 
-pgflow is tested on PostgreSQL 16 and 19.
+pgflow is tested on PostgreSQL 16, 17, 18 and 19, in CI on every push
+(see [Testing](#testing)).
 
 ## Installation
 
@@ -855,6 +859,45 @@ backfills, per-tenant sub-flows, sensors, timeouts with cleanup,
 best-effort fan-out, API pagination (each page's response pushes the next),
 and flow nodes nested two levels deep (`demo.nested`). `SELECT * FROM demo.catalog` lists them with their
 arguments, and the [console README](ui/README.md#demo-and-stress-test-flows) describes each one.
+
+## Testing
+
+`test/regress.sh` is the regression suite for both libraries. It covers:
+
+* a fresh install, and an upgrade from the previous release compared with a fresh install;
+* the guards against loading scripts out of order;
+* a client-only database talking to the server over dblink;
+* the argument schema validator, `flow.active_runs()` and `flow.push_steps()`;
+* the demo flows end to end on a running orchestrator, including nested
+  flow nodes, `set_priority`, and late responses;
+* the console's access levels.
+
+`test/ci.sh [version]` starts the docker stack in `ui/deploy` on a fresh
+database of that PostgreSQL version, under its own compose project and ports
+so it runs beside a development stack. It waits for the orchestrator, runs
+the suite, and removes the stack. CI runs it on PostgreSQL 16, 17, 18 and 19
+on every push (`.github/workflows/test.yml`), with pgasync's main branch
+checked out beside this repository; pgasync's own CI runs the same suite.
+
+```bash
+test/ci.sh 17                 # one version, fresh stack
+test/regress.sh               # against the running console stack
+test/regress.sh install schema active   # some sections only
+```
+
+`test/bench.sh` measures throughput and latency with the stress flows on a
+database with a running orchestrator (the console stack's, by default):
+
+```bash
+test/bench.sh                         # every workload, 20,000 tasks each
+TASKS=100000 MARKDOWN=1 test/bench.sh select fanout
+```
+
+For each workload it reports the steady, peak and aggregate rates, and the
+time from push to start. It also reports the orchestrator's cycle time from
+its own timer, the `async.timer()` segments logged to `async.server_log`.
+Results are in pgasync's
+[Performance](https://github.com/merlinm/pgasync#performance) section.
 
 ## Current state and open research
 

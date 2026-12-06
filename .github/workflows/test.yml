@@ -1,0 +1,34 @@
+# The regression suite (test/regress.sh) on each supported PostgreSQL
+# version, against the docker stack in ui/deploy (test/ci.sh).  pgasync is
+# checked out beside this repository, from its main branch.
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  regress:
+    name: PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 17, 18, 19]
+    steps:
+      # full history and tags: the upgrade tests install the previous release
+      - uses: actions/checkout@v4
+        with:
+          path: pgflow
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: merlinm/pgasync
+          path: pgasync
+          fetch-depth: 0
+      - name: regress
+        run: pgflow/test/ci.sh ${{ matrix.pg }}
+        env:
+          ASYNC_DIR: ${{ github.workspace }}/pgasync
